@@ -1,0 +1,148 @@
+import {
+  errorResponse,
+  HttpError,
+  requireAuthorizedCaller,
+  sanitizeId,
+} from '../_shared/auth.ts';
+import { corsHeaders } from '../_shared/cors.ts';
+import {
+  assertSafeAndModeratedText,
+  scrubNicknames,
+  sha256Hex,
+} from '../_shared/moderation.ts';
+import {
+  ART_STYLES,
+  SAFETY_RULES,
+  vertexGenerateImage,
+  vertexGenerateJson,
+} from '../_shared/vertex.ts';
+
+const UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+Deno.serve(async (req) => {
+  if (req.method === 'OPTIONS') {
+    return new Response('ok', { headers: corsHeaders });
+  }
+  try {
+    const body = await req.json();
+    const bookId = sanitizeId(body.book_id, 'book_id');
+    const characterId = body.character_id
+      ? sanitizeId(body.character_id, 'character_id')
+      : undefined;
+    const styleId = String(body.art_style ?? 'watercolor');
+    const ageBand = String(body.age_band ?? '8-10');
+    const rawName = String(body.name ?? 'Hero').slice(0, 40);
+    const rawSpecies = String(body.species ?? 'Character').slice(0, 40);
+    const rawKidDesc = String(body.kid_description ?? '').slice(0, 400);
+    const rawExtra = Array.isArray(body.extra_details)
+      ? body.extra_details.map((d: unknown) => String(d)).join('. ').slice(0, 400)
+      : '';
+    const moderationToken = body.moderation_token
+      ? String(body.moderation_token)
+      : undefined;
+    const expectedTextHash = body.text_hash
+      ? String(body.text_hash)
+      : undefined;
+    const styleText = ART_STYLES[styleId] ?? ART_STYLES.watercolor;
+
+    // 1. Authenticate caller, check parental consent, verify book membership, and consume 1 image quota unit.
+    const caller = await requireAuthorizedCaller(req, {
+      bookId,
+      requireBookAccess: true,
+      quotaCost: 1,
+    });
+
+    // 2. Enforce privacy (PII + nickname scrubbing) and explicit moderation on character fields.
+    const combinedRaw = [rawName, rawSpecies, rawKidDesc, rawExtra]
+      .filter((s) => s.trim().length > 0)
+      .join('. ');
+
+    if (expectedTextHash) {
+      const actualHash = await sha256Hex(combinedRaw);
+      if (actualHash !== expectedTextHash) {
+        throw new HttpError(
+          422,
+          'Character description changed after moderation; please re-check before generating',
+        );
+      }
+    }
+
+    await assertSafeAndModeratedText({
+      text: combinedRaw,
+      ageBand,
+      userId: caller.userId,
+      nicknames: caller.nicknames,
+      moderationToken,
+      requireExplicitToken: true,
+      admin: caller.admin,
+      subjectType: 'character',
+      subjectId: characterId,
+    });
+
+    const name = scrubNicknames(rawName, caller.nicknames);
+    const species = scrubNicknames(rawSpecies, caller.nicknames);
+    const kidDesc = scrubNicknames(rawKidDesc, caller.nicknames);
+    const extra = scrubNicknames(rawExtra, caller.nicknames);
+
+    const spec = await vertexGenerateJson<{
+      visual_description: string;
+      palette: string[];
+    }>({
+      system:
+        "Turn a child's character description into a precise visual specification (max 60 words) for an illustrator. " +
+        SAFETY_RULES,
+      prompt: `Name: ${name}\nSpecies: ${species}\nDescription: ${kidDesc} ${extra}`,
+      schema: {
+        type: 'OBJECT',
+        properties: {
+          visual_description: { type: 'STRING' },
+          palette: { type: 'ARRAY', items: { type: 'STRING' } },
+        },
+        required: ['visual_description', 'palette'],
+      },
+      temperature: 0.4,
+    });
+
+    const imagePrompt =
+      "Character reference sheet for a children's picture book. Single character, full body, front-facing, centered, plain off-white background, no text. " +
+      `Style: ${styleText}. Character: ${name} (${species}). ${spec.visual_description}. ` +
+      `Palette: ${spec.palette.join(', ')}. ${SAFETY_RULES}`;
+
+    const img = await vertexGenerateImage({ prompt: imagePrompt });
+
+    const fileId = characterId ?? crypto.randomUUID();
+    const path = `books/${bookId}/characters/${fileId}-${Date.now()}.png`;
+    await caller.admin.storage.from('book-images').upload(path, img.bytes, {
+      contentType: img.mimeType,
+      upsert: true,
+    });
+    const { data: signed } = await caller.admin.storage
+      .from('book-images')
+      .createSignedUrl(path, 60 * 60 * 24 * 7);
+
+    if (characterId && UUID_RE.test(bookId) && UUID_RE.test(characterId)) {
+      await caller.admin
+        .from('characters')
+        .update({
+          locked_description: spec,
+          reference_image_path: path,
+          status: 'succeeded',
+        })
+        .eq('id', characterId)
+        .eq('book_id', bookId);
+    }
+
+    return new Response(
+      JSON.stringify({
+        visual_description: spec.visual_description,
+        palette: spec.palette,
+        image_path: path,
+        image_url: signed?.signedUrl ?? '',
+      }),
+      { headers: { ...corsHeaders, 'Content-Type': 'application/json' } },
+    );
+  } catch (err) {
+    return errorResponse(err);
+  }
+});

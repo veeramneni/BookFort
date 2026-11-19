@@ -1,0 +1,550 @@
+import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:go_router/go_router.dart';
+import 'package:storypals/app/theme.dart';
+import 'package:storypals/data/models/book_models.dart';
+import 'package:storypals/features/book/library_providers.dart';
+import 'package:storypals/features/family/family_providers.dart';
+import 'package:storypals/ui/components.dart';
+import 'package:storypals/ui/illustration_frame.dart';
+import 'package:storypals/ui/voice_button.dart';
+
+class _CharacterIdea {
+  const _CharacterIdea({
+    required this.emoji,
+    required this.name,
+    required this.species,
+    required this.desc,
+  });
+
+  final String emoji;
+  final String name;
+  final String species;
+  final String desc;
+}
+
+const _characterIdeas = <_CharacterIdea>[
+  _CharacterIdea(
+    emoji: '🐉',
+    name: 'Pip',
+    species: 'Purple Dragon',
+    desc: 'Tiny wings, cozy yellow knitted scarf, friendly big eyes',
+  ),
+  _CharacterIdea(
+    emoji: '🐶',
+    name: 'Biscuit',
+    species: 'Rocket Corgi',
+    desc: 'Chubby orange corgi wearing brass goggles and a red jetpack',
+  ),
+  _CharacterIdea(
+    emoji: '🦉',
+    name: 'Captain Ollie',
+    species: 'Starlight Owl',
+    desc: 'Silver feathers, round gold glasses, navy captain hat',
+  ),
+];
+
+class CharacterStudioScreen extends ConsumerStatefulWidget {
+  const CharacterStudioScreen({super.key, required this.bookId});
+  final String bookId;
+
+  @override
+  ConsumerState<CharacterStudioScreen> createState() =>
+      _CharacterStudioScreenState();
+}
+
+class _CharacterStudioScreenState extends ConsumerState<CharacterStudioScreen> {
+  final _nameController = TextEditingController();
+  final _speciesController = TextEditingController();
+  final _descController = TextEditingController();
+  String? _error;
+
+  @override
+  void dispose() {
+    _nameController.dispose();
+    _speciesController.dispose();
+    _descController.dispose();
+    super.dispose();
+  }
+
+  void _fillCharacterIdea(_CharacterIdea idea) {
+    setState(() {
+      _nameController.text = idea.name;
+      _speciesController.text = idea.species;
+      _descController.text = idea.desc;
+      _error = null;
+    });
+  }
+
+  Future<void> _addCharacter(String authorId) async {
+    final name = _nameController.text.trim();
+    final species = _speciesController.text.trim();
+    final desc = _descController.text.trim();
+    if (name.isEmpty || desc.isEmpty) {
+      setState(() => _error = 'Give your character a name and description!');
+      return;
+    }
+    setState(() => _error = null);
+    _nameController.clear();
+    _speciesController.clear();
+    _descController.clear();
+
+    final err = await ref
+        .read(libraryProvider.notifier)
+        .addCharacter(
+          bookId: widget.bookId,
+          name: name,
+          species: species.isEmpty ? 'Adventurer' : species,
+          description: desc,
+          createdBy: authorId,
+        );
+    if (err != null && mounted && (ModalRoute.of(context)?.isCurrent ?? true)) {
+      showSpToast(context, err, icon: Icons.info_outline_rounded);
+    }
+  }
+
+  Future<void> _promptCoAuthorDetail(
+    BuildContext context,
+    Book book,
+    BookCharacter character,
+  ) async {
+    final controller = TextEditingController();
+    final detail = await showDialog<String>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text('Add a Detail to ${character.name}'),
+        content: TextField(
+          controller: controller,
+          autofocus: true,
+          decoration: const InputDecoration(
+            labelText: 'One fun detail (e.g. wears red boots)',
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(context).pop(controller.text.trim()),
+            child: const Text('Add & Repaint'),
+          ),
+        ],
+      ),
+    );
+    controller.dispose();
+    if (detail != null && detail.isNotEmpty) {
+      final notifier = ref.read(libraryProvider.notifier);
+      notifier.addCharacterDetail(book.id, character.id, detail);
+      final err = await notifier.paintCharacter(book.id, character.id);
+      if (err != null && context.mounted) {
+        showSpToast(context, err, icon: Icons.info_outline_rounded);
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final book = ref.watch(bookProvider(widget.bookId));
+    final activeKid = ref.watch(activeKidProvider);
+    if (book == null) {
+      return Scaffold(
+        appBar: AppBar(
+          actions: [
+            IconButton(
+              tooltip: 'Back to Bookshelf',
+              onPressed: () => context.go('/kid'),
+              icon: const Icon(Icons.home_rounded),
+            ),
+            const SizedBox(width: 4),
+          ],
+        ),
+        body: Center(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Text('Book not found'),
+              const SizedBox(height: 12),
+              FilledButton.icon(
+                onPressed: () => context.go('/kid'),
+                icon: const Icon(Icons.home_rounded),
+                label: const Text('Back to Bookshelf'),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+
+    final wide = MediaQuery.sizeOf(context).width >= 600;
+    final t = Theme.of(context).textTheme;
+
+    return Scaffold(
+      appBar: AppBar(
+        title: Text(
+          wide
+              ? '${book.title} · Character Workshop'
+              : 'Characters · ${book.title}',
+          overflow: TextOverflow.ellipsis,
+        ),
+        actions: [
+          if (!book.isSample)
+            IconButton(
+              tooltip: 'Edit Title & Story Idea',
+              onPressed: () => showEditBookMetaDialog(context, ref, book),
+              icon: const Icon(Icons.edit_outlined),
+            ),
+          IconButton(
+            tooltip: 'Back to Bookshelf',
+            onPressed: () => context.go('/kid'),
+            icon: const Icon(Icons.home_rounded),
+          ),
+          const SizedBox(width: 4),
+        ],
+      ),
+      bottomNavigationBar: SafeArea(
+        child: Container(
+          padding: const EdgeInsets.fromLTRB(20, 12, 20, 14),
+          decoration: const BoxDecoration(
+            color: SpColors.card,
+            border: Border(top: BorderSide(color: SpColors.line, width: 1.5)),
+            boxShadow: [
+              BoxShadow(
+                color: Color(0x122B2350),
+                blurRadius: 18,
+                offset: Offset(0, -6),
+              ),
+            ],
+          ),
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              Flexible(
+                child: OutlinedButton.icon(
+                  onPressed: () => context.go('/kid'),
+                  icon: const Icon(Icons.auto_stories_rounded, size: 18),
+                  label: const Text('Bookshelf'),
+                ),
+              ),
+              const SizedBox(width: 10),
+              Flexible(
+                child: FilledButton.icon(
+                  style: FilledButton.styleFrom(
+                    backgroundColor: SpColors.grape,
+                    foregroundColor: Colors.white,
+                  ),
+                  onPressed: () => context.go('/kid/book/${book.id}/write'),
+                  icon: const Icon(Icons.edit_note_rounded),
+                  label: const Text('Write Story Pages'),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+      body: Center(
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.fromLTRB(20, 10, 20, 48),
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 860),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                const StudioStepRail(activeStep: 2),
+                const SizedBox(height: 14),
+                HootPromptBanner(
+                  title: 'Who stars in "${book.title}"?',
+                  subtitle:
+                      'Describe your hero once and Hoot locks their look in ${book.artStyle.name} so they match on every page!',
+                ),
+                const SizedBox(height: 18),
+                SpCard(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      SectionTitle(
+                        'Invent a Character',
+                        subtitle:
+                            'Locked in ${book.artStyle.name} so they look identical on every page.',
+                      ),
+                      const SizedBox(height: 12),
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        children: [
+                          Text(
+                            'Quick starter:',
+                            style: t.labelMedium?.copyWith(
+                              color: SpColors.inkSoft,
+                            ),
+                          ),
+                          for (final idea in _characterIdeas)
+                            Pressable(
+                              onTap: () => _fillCharacterIdea(idea),
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 12,
+                                  vertical: 7,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: SpColors.paper,
+                                  borderRadius: BorderRadius.circular(999),
+                                  border: Border.all(
+                                    color: SpColors.line,
+                                    width: 1.5,
+                                  ),
+                                ),
+                                child: Text(
+                                  '${idea.emoji} ${idea.name} (${idea.species})',
+                                  style: t.labelMedium,
+                                ),
+                              ),
+                            ),
+                        ],
+                      ),
+                      const SizedBox(height: 14),
+                      if (wide)
+                        Row(
+                          children: [
+                            Expanded(
+                              child: TextField(
+                                controller: _nameController,
+                                decoration: const InputDecoration(
+                                  labelText: 'Character Name (e.g. Pip)',
+                                  prefixIcon: Icon(
+                                    Icons.badge_rounded,
+                                    color: SpColors.grape,
+                                  ),
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 12),
+                            Expanded(
+                              child: TextField(
+                                controller: _speciesController,
+                                decoration: const InputDecoration(
+                                  labelText:
+                                      'Who are they? (e.g. Purple Dragon)',
+                                  prefixIcon: Icon(
+                                    Icons.pets_rounded,
+                                    color: SpColors.coral,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ],
+                        )
+                      else ...[
+                        TextField(
+                          controller: _nameController,
+                          decoration: const InputDecoration(
+                            labelText: 'Character Name (e.g. Pip)',
+                            prefixIcon: Icon(
+                              Icons.badge_rounded,
+                              color: SpColors.grape,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(height: 12),
+                        TextField(
+                          controller: _speciesController,
+                          decoration: const InputDecoration(
+                            labelText: 'Who are they? (e.g. Purple Dragon)',
+                            prefixIcon: Icon(
+                              Icons.pets_rounded,
+                              color: SpColors.coral,
+                            ),
+                          ),
+                        ),
+                      ],
+                      const SizedBox(height: 12),
+                      Row(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Expanded(
+                            child: TextField(
+                              controller: _descController,
+                              maxLines: 2,
+                              decoration: InputDecoration(
+                                labelText:
+                                    'What do they wear or look like? (Speak or type)',
+                                hintText:
+                                    'Tiny wings, yellow knitted scarf, friendly eyes...',
+                                errorText: _error,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 12),
+                          VoiceButton(
+                            label: 'Speak',
+                            onText: (words) {
+                              final cur = _descController.text.trim();
+                              _descController.text =
+                                  cur.isEmpty ? words : '$cur $words';
+                            },
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 14),
+                      FilledButton.icon(
+                        style: FilledButton.styleFrom(
+                          backgroundColor: SpColors.grape,
+                          foregroundColor: Colors.white,
+                        ),
+                        onPressed: () =>
+                            _addCharacter(activeKid?.id ?? 'kid-maya'),
+                        icon: const Icon(Icons.auto_awesome_rounded),
+                        label: const Text('Lock & Paint Character Sheet'),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 24),
+                SectionTitle(
+                  'Cast of Characters (${book.characters.length})',
+                  subtitle: book.isCollaborative
+                      ? 'Co-authors can tap "+ Detail" on each other\'s characters!'
+                      : 'These reference sheets keep your characters consistent across all pages.',
+                ),
+                const SizedBox(height: 14),
+                if (book.characters.isEmpty)
+                  SpCard(
+                    color: SpColors.paperDeep.withValues(alpha: 0.65),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                        vertical: 20,
+                        horizontal: 16,
+                      ),
+                      child: Column(
+                        children: [
+                          const Text('🎭', style: TextStyle(fontSize: 36)),
+                          const SizedBox(height: 8),
+                          Text(
+                            'Your stage is ready!',
+                            style: t.titleMedium,
+                            textAlign: TextAlign.center,
+                          ),
+                          const SizedBox(height: 4),
+                          Text(
+                            'Invent 1 to 3 characters above so Hoot can paint them consistently, or tap "Write Story Pages" below to start writing right away.',
+                            textAlign: TextAlign.center,
+                            style: t.bodySmall,
+                          ),
+                        ],
+                      ),
+                    ),
+                  )
+                else
+                  LayoutBuilder(
+                    builder: (context, c) {
+                      final cols = (c.maxWidth / 260).floor().clamp(1, 3);
+                      return GridView.builder(
+                        shrinkWrap: true,
+                        physics: const NeverScrollableScrollPhysics(),
+                        itemCount: book.characters.length,
+                        gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                          crossAxisCount: cols,
+                          mainAxisSpacing: 16,
+                          crossAxisSpacing: 16,
+                          childAspectRatio: 0.68,
+                        ),
+                        itemBuilder: (context, i) {
+                          final ch = book.characters[i];
+                          return SpCard(
+                            padding: const EdgeInsets.all(14),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                              children: [
+                                Expanded(
+                                  child: IllustrationFrame(
+                                    style: book.artStyle,
+                                    imageRef: ch.imageRef,
+                                    imagePath: ch.imagePath,
+                                    bookId: book.id,
+                                    painting: ch.status == GenStatus.working,
+                                    characters: [ch],
+                                    emptyHint: ch.fullDescription,
+                                  ),
+                                ),
+                                const SizedBox(height: 10),
+                                Row(
+                                  children: [
+                                    Expanded(
+                                      child: Text(
+                                        ch.name,
+                                        style: t.titleMedium,
+                                      ),
+                                    ),
+                                    Pill(
+                                      label: ch.species,
+                                      color: book.artStyle.color,
+                                    ),
+                                  ],
+                                ),
+                                const SizedBox(height: 6),
+                                Text(
+                                  ch.fullDescription,
+                                  maxLines: 3,
+                                  style: t.bodySmall,
+                                ),
+                                const SizedBox(height: 10),
+                                Row(
+                                  children: [
+                                    Expanded(
+                                      child: OutlinedButton.icon(
+                                        style: OutlinedButton.styleFrom(
+                                          padding: const EdgeInsets.symmetric(
+                                            vertical: 8,
+                                            horizontal: 10,
+                                          ),
+                                        ),
+                                        onPressed: () => _promptCoAuthorDetail(
+                                          context,
+                                          book,
+                                          ch,
+                                        ),
+                                        icon: const Icon(
+                                          Icons.add_reaction_outlined,
+                                          size: 16,
+                                        ),
+                                        label: const Text('+ Detail'),
+                                      ),
+                                    ),
+                                    IconButton(
+                                      tooltip: 'Remove character',
+                                      onPressed: () => ref
+                                          .read(libraryProvider.notifier)
+                                          .removeCharacter(book.id, ch.id),
+                                      icon: const Icon(
+                                        Icons.delete_outline_rounded,
+                                        size: 20,
+                                      ),
+                                    ),
+                                    IconButton(
+                                      tooltip: 'Repaint',
+                                      onPressed: () => ref
+                                          .read(libraryProvider.notifier)
+                                          .paintCharacter(book.id, ch.id),
+                                      icon: const Icon(
+                                        Icons.refresh_rounded,
+                                        color: SpColors.grape,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ],
+                            ),
+                          );
+                        },
+                      );
+                    },
+                  ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}

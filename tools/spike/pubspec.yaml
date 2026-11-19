@@ -1,0 +1,16 @@
+name: storypals_spike
+description: Phase 0 risk spikes for StoryPals (character consistency, art styles, writing helper). Throwaway code.
+publish_to: none
+version: 0.0.1
+
+environment:
+  sdk: ^3.8.0
+
+dependencies:
+  args: ^2.6.0
+  googleapis_auth: ^2.0.0
+  http: ^1.2.2
+  path: ^1.9.0
+
+dev_dependencies:
+  lints: ^5.0.0
