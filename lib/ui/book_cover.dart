@@ -1,7 +1,7 @@
 import 'package:flutter/material.dart';
-import 'package:storypals/app/theme.dart';
-import 'package:storypals/data/models/book_models.dart';
-import 'package:storypals/ui/components.dart';
+import 'package:bookfort/app/theme.dart';
+import 'package:bookfort/data/models/book_models.dart';
+import 'package:bookfort/ui/components.dart';
 
 /// A tactile hardcover: cover art, title band, spine shading.
 class BookCover extends StatelessWidget {

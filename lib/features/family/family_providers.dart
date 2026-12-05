@@ -1,13 +1,14 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
-import 'package:storypals/app/age_band_config.dart';
-import 'package:storypals/core/env.dart';
-import 'package:storypals/core/feature_flags.dart';
-import 'package:storypals/core/local_store.dart';
-import 'package:storypals/core/pin_hasher.dart';
-import 'package:storypals/data/models/child_profile.dart';
-import 'package:storypals/data/models/parent_profile.dart';
-import 'package:storypals/data/repositories/family_repository.dart';
+import 'package:bookfort/app/age_band_config.dart';
+import 'package:bookfort/core/env.dart';
+import 'package:bookfort/core/feature_flags.dart';
+import 'package:bookfort/core/local_store.dart';
+import 'package:bookfort/core/pin_hasher.dart';
+import 'package:bookfort/data/models/child_profile.dart';
+import 'package:bookfort/data/models/parent_profile.dart';
+import 'package:bookfort/data/repositories/family_repository.dart';
+import 'package:bookfort/features/auth/onboarding_providers.dart';
 
 const devParentId = 'dev-parent';
 
@@ -67,11 +68,30 @@ class ParentNotifier extends AsyncNotifier<ParentProfile?> {
     );
   }
 
-  /// Family-beta consent (allow-list gated on the server).
-  Future<void> grantBetaConsent({required bool friendCollab}) async {
+  /// Records parental consent on the server.
+  Future<void> grantParentConsent({required bool friendCollab}) async {
     final profile = await ref
         .read(familyRepositoryProvider)
-        .grantBetaConsent(friendCollab: friendCollab);
+        .grantParentConsent(friendCollab: friendCollab);
+    state = AsyncData(profile);
+  }
+
+  /// Revokes parental consent on the server via `revoke_my_consent`.
+  Future<void> revokeParentConsent() async {
+    if (kBypassAuthAndConsent) {
+      final current = state.asData?.value;
+      if (current != null) {
+        state = AsyncData(
+          ParentProfile(
+            id: current.id,
+            displayName: current.displayName,
+            consentStatus: ConsentStatus.revoked,
+          ),
+        );
+      }
+      return;
+    }
+    final profile = await ref.read(familyRepositoryProvider).revokeConsent();
     state = AsyncData(profile);
   }
 }
@@ -81,6 +101,7 @@ final parentProfileProvider =
 
 class ChildrenNotifier extends Notifier<List<ChildProfile>> {
   LocalStore get _store => ref.read(localStoreProvider);
+  bool _applyingDraft = false;
 
   @override
   List<ChildProfile> build() {
@@ -112,7 +133,40 @@ class ChildrenNotifier extends Notifier<List<ChildProfile>> {
       final kids = await ref
           .read(familyRepositoryProvider)
           .listChildren(parent.id);
-      if (ref.mounted) state = kids;
+      if (!ref.mounted) return;
+      state = kids;
+
+      final draft = ref.read(pendingChildDraftProvider);
+      if (draft != null) {
+        if (kids.isEmpty && !_applyingDraft) {
+          _applyingDraft = true;
+          try {
+            final created = await ref
+                .read(familyRepositoryProvider)
+                .createChild(
+                  parentId: parent.id,
+                  nickname: draft.nickname,
+                  avatarKey: draft.avatarKey,
+                  ageBand: draft.ageBand,
+                );
+            if (!ref.mounted) return;
+            state = [created];
+            ref.read(pendingChildDraftProvider.notifier).clear();
+            ref.read(activeKidProvider.notifier).enter(created);
+          } catch (_) {
+            // Leave FamilyHubScreen ready to let the parent finish setup if
+            // the network call failed.
+            if (ref.mounted) {
+              ref.read(pendingChildDraftProvider.notifier).clear();
+            }
+          } finally {
+            _applyingDraft = false;
+          }
+        } else if (kids.isNotEmpty) {
+          // Returning family already has profiles; drop the onboarding draft.
+          ref.read(pendingChildDraftProvider.notifier).clear();
+        }
+      }
     } catch (_) {}
   }
 
@@ -121,8 +175,9 @@ class ChildrenNotifier extends Notifier<List<ChildProfile>> {
     required String nickname,
     required String avatarKey,
     required AgeBand ageBand,
-    required String pin,
+    String pin = '',
   }) async {
+    final trimmedPin = pin.trim();
     if (AppEnv.remote) {
       final parent = ref.read(parentProfileProvider).asData?.value;
       if (parent == null) return 'Please sign in again.';
@@ -134,7 +189,7 @@ class ChildrenNotifier extends Notifier<List<ChildProfile>> {
               nickname: nickname,
               avatarKey: avatarKey,
               ageBand: ageBand,
-              pin: pin,
+              pin: trimmedPin,
             );
         state = [...state, child];
         return null;
@@ -148,7 +203,7 @@ class ChildrenNotifier extends Notifier<List<ChildProfile>> {
       nickname: nickname.trim(),
       avatarKey: avatarKey,
       ageBand: ageBand,
-      pinHash: PinHasher.hash(devParentId, pin),
+      pinHash: trimmedPin.isEmpty ? '' : PinHasher.hash(devParentId, trimmedPin),
     );
     state = [...state, child];
     _save();

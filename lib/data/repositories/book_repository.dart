@@ -1,6 +1,6 @@
 import 'package:supabase_flutter/supabase_flutter.dart';
-import 'package:storypals/app/age_band_config.dart';
-import 'package:storypals/data/models/book_models.dart';
+import 'package:bookfort/app/age_band_config.dart';
+import 'package:bookfort/data/models/book_models.dart';
 
 /// Supabase persistence for books, pages and characters.
 /// Server-managed fields (image paths, moderation status, locked descriptions)
@@ -18,7 +18,56 @@ class BookRepository {
         .from('books')
         .select(_select)
         .order('created_at', ascending: false);
-    return [for (final r in rows) bookFromRow(r)];
+
+    // Cross-family co-authors are hidden from direct `children` selects by RLS
+    // so `pin_hash` / `parent_id` / `age_band` are never exposed across
+    // families. Only call the minimal display-profile RPC when a book has a
+    // member whose `children` join was filtered out by RLS.
+    final bookIdsMissingAuthor = <String>[];
+    for (final r in rows) {
+      final hasUnresolved = _rows(
+        r['book_members'],
+      ).any((m) => m['children'] is! Map<String, dynamic>);
+      if (hasUnresolved && r['id'] is String) {
+        bookIdsMissingAuthor.add(r['id'] as String);
+      }
+    }
+
+    var coauthorProfiles = const <String, Map<String, dynamic>>{};
+    if (bookIdsMissingAuthor.isNotEmpty) {
+      coauthorProfiles = await _fetchCoauthorProfiles(bookIdsMissingAuthor);
+    }
+
+    return [
+      for (final r in rows)
+        bookFromRow(r, coauthorProfiles: coauthorProfiles),
+    ];
+  }
+
+  Future<Map<String, Map<String, dynamic>>> _fetchCoauthorProfiles(
+    List<String> bookIds,
+  ) async {
+    try {
+      final res = await _c.rpc<dynamic>(
+        'list_book_coauthor_profiles',
+        params: {'p_book_ids': bookIds},
+      );
+      final out = <String, Map<String, dynamic>>{};
+      for (final row in _rows(res)) {
+        final childId = row['child_id'] as String?;
+        final nickname = row['nickname'] as String?;
+        if (childId != null && nickname != null) {
+          out[childId] = {
+            'id': childId,
+            'nickname': nickname,
+            'avatar_key': row['avatar_key'] as String? ?? 'dragon',
+          };
+        }
+      }
+      return out;
+    } catch (_) {
+      return const {};
+    }
   }
 
   Future<String> createBook({
@@ -52,7 +101,6 @@ class BookRepository {
     required String bookId,
     required StoryPage page,
     required int pageNumber,
-    Future<void> Function()? beforeInsert,
   }) async {
     final updated = await _c
         .from('pages')
@@ -60,7 +108,6 @@ class BookRepository {
         .eq('id', page.id)
         .select('id');
     if (updated.isEmpty) {
-      await beforeInsert?.call();
       await _c.from('pages').insert({
         'id': page.id,
         'book_id': bookId,
@@ -72,8 +119,51 @@ class BookRepository {
     }
   }
 
+  /// Restores both page text and persisted artwork (`image_path` / `scene_prompt`)
+  /// atomically on the server from a trusted `book_activity` snapshot.
+  Future<Map<String, dynamic>> restorePageSnapshot({
+    required String bookId,
+    required String eventId,
+  }) async {
+    return await _c.rpc<Map<String, dynamic>>(
+      'restore_page_snapshot',
+      params: {'p_book_id': bookId, 'p_event_id': eventId},
+    );
+  }
+
   Future<void> deletePage(String pageId) async {
-    await _c.from('pages').delete().eq('id', pageId);
+    await _c.rpc<void>(
+      'delete_page_and_renumber',
+      params: {'p_page_id': pageId},
+    );
+  }
+
+  Future<int> insertPageAt({
+    required String bookId,
+    required String pageId,
+    required String authorChildId,
+    required int position,
+  }) async {
+    final res = await _c.rpc<dynamic>(
+      'insert_page_at',
+      params: {
+        'p_book_id': bookId,
+        'p_page_id': pageId,
+        'p_author_child_id': authorChildId,
+        'p_position': position,
+      },
+    );
+    return (res as num?)?.toInt() ?? position;
+  }
+
+  Future<void> reorderMainPages({
+    required String bookId,
+    required List<String> pageIds,
+  }) async {
+    await _c.rpc<void>(
+      'reorder_book_pages',
+      params: {'p_book_id': bookId, 'p_page_ids': pageIds},
+    );
   }
 
   Future<void> setTurn(String bookId, String childId) async {
@@ -106,8 +196,10 @@ class BookRepository {
         .eq('id', bookId);
   }
 
+  /// Deletes the book and cleans up all stored illustrations and cached
+  /// narration audio via the `delete-book` Edge Function.
   Future<void> deleteBook(String bookId) async {
-    await _c.from('books').delete().eq('id', bookId);
+    await _c.functions.invoke('delete-book', body: {'book_id': bookId});
   }
 
   Future<void> insertCharacter(String bookId, BookCharacter ch) async {
@@ -156,11 +248,135 @@ class BookRepository {
     }
   }
 
+  Future<void> insertActivity(BookActivityEvent event) async {
+    await _c.from('book_activity').insert({
+      'id': event.id,
+      'book_id': event.bookId,
+      'actor_child_id': event.actorChildId,
+      'event_type': event.eventType.dbValue,
+      'summary': _clip(event.summary, 240),
+      if (event.snapshot != null) 'snapshot': event.snapshot,
+    });
+  }
+
+  Future<List<BookActivityEvent>> fetchActivityForBook(
+    String bookId, {
+    int limit = 40,
+  }) async {
+    try {
+      final rows = await _c
+          .from('book_activity')
+          .select()
+          .eq('book_id', bookId)
+          .order('created_at', ascending: false)
+          .limit(limit);
+      return [for (final r in rows) BookActivityEvent.fromJson(r)];
+    } catch (_) {
+      // Gracefully degrade if the activity migration hasn't been pushed yet.
+      return const [];
+    }
+  }
+
+  Future<Map<String, List<BookActivityEvent>>> fetchRecentActivity({
+    int limit = 60,
+  }) async {
+    try {
+      final rows = await _c
+          .from('book_activity')
+          .select()
+          .order('created_at', ascending: false)
+          .limit(limit);
+      final byBook = <String, List<BookActivityEvent>>{};
+      for (final r in rows) {
+        final ev = BookActivityEvent.fromJson(r);
+        byBook.putIfAbsent(ev.bookId, () => []).add(ev);
+      }
+      return byBook;
+    } catch (_) {
+      return const {};
+    }
+  }
+
+  Future<Map<String, dynamic>> createInvite({
+    required String bookId,
+    required String inviterChildId,
+  }) async {
+    return await _c.rpc<Map<String, dynamic>>(
+      'create_book_invite',
+      params: {
+        'p_book_id': bookId,
+        'p_inviter_child_id': inviterChildId,
+      },
+    );
+  }
+
+  Future<Map<String, dynamic>> lookupInvite(String code) async {
+    return await _c.rpc<Map<String, dynamic>>(
+      'lookup_book_invite',
+      params: {'p_code': code.trim().toUpperCase()},
+    );
+  }
+
+  Future<void> acceptInviteByCode({
+    required String code,
+    required String acceptingChildId,
+  }) async {
+    await _c.rpc<Map<String, dynamic>>(
+      'accept_book_invite_by_code',
+      params: {
+        'p_code': code.trim().toUpperCase(),
+        'p_accepting_child_id': acceptingChildId,
+      },
+    );
+  }
+
+  /// Revokes a co-author's access to [bookId] (callable by either the book
+  /// owner's parent to remove a co-author, or the co-author's parent to leave).
+  /// Returns the server payload (`removed`, `left_book`, `owner_child_id`).
+  Future<Map<String, dynamic>> removeBookCoauthor({
+    required String bookId,
+    required String coauthorChildId,
+  }) async {
+    final res = await _c.rpc<dynamic>(
+      'remove_book_coauthor',
+      params: {
+        'p_book_id': bookId,
+        'p_coauthor_child_id': coauthorChildId,
+      },
+    );
+    if (res is Map<String, dynamic>) return res;
+    if (res is Map) return Map<String, dynamic>.from(res);
+    return const {'removed': true};
+  }
+
+  /// Cancels any open pending invite codes for [bookId].
+  Future<int> revokeBookInvites(String bookId) async {
+    final res = await _c.rpc<dynamic>(
+      'revoke_book_invites',
+      params: {'p_book_id': bookId},
+    );
+    return (res as num?)?.toInt() ?? 0;
+  }
+
+  Future<String> passTurnRemote({
+    required String bookId,
+    required String fromChildId,
+  }) async {
+    final res = await _c.rpc<dynamic>(
+      'pass_book_turn',
+      params: {'p_book_id': bookId, 'p_from_child_id': fromChildId},
+    );
+    return '$res';
+  }
+
   static String _clip(String s, int n) => s.length > n ? s.substring(0, n) : s;
 
   // ------------------------------------------------------------ mapping
 
-  static Book bookFromRow(Map<String, dynamic> r) {
+  static Book bookFromRow(
+    Map<String, dynamic> r, {
+    Map<String, Map<String, dynamic>> coauthorProfiles = const {},
+  }) {
     final members = _rows(r['book_members'])
       ..sort((a, b) {
         final ao = a['role'] == 'owner' ? 0 : 1;
@@ -170,13 +386,18 @@ class BookRepository {
       });
     final authors = <BookAuthor>[];
     for (final m in members) {
-      final c = m['children'];
+      final childId = m['child_id'] as String?;
+      final joined = m['children'];
+      final c = joined is Map<String, dynamic>
+          ? joined
+          : (childId != null ? coauthorProfiles[childId] : null);
       if (c is Map<String, dynamic>) {
         authors.add(
           BookAuthor(
             childId: c['id'] as String,
             nickname: c['nickname'] as String,
             avatarKey: c['avatar_key'] as String? ?? 'dragon',
+            isOwner: m['role'] == 'owner',
           ),
         );
       }
@@ -194,6 +415,7 @@ class BookRepository {
         StoryPage(
           id: p['id'] as String,
           authorChildId: p['author_child_id'] as String,
+          pageNumber: p['page_number'] as int?,
           text: p['text'] as String? ?? '',
           characterIds: [
             for (final pc in _rows(p['page_characters']))

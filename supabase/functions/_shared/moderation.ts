@@ -1,6 +1,6 @@
 import { SupabaseClient } from 'jsr:@supabase/supabase-js@2';
 import { HttpError } from './auth.ts';
-import { SAFETY_RULES, vertexGenerateJson } from './vertex.ts';
+import { TEXT_SAFETY_RULES, vertexGenerateJson } from './vertex.ts';
 
 const EMAIL_RE = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/;
 const PHONE_RE =
@@ -164,11 +164,12 @@ export async function evaluateTextSafety(opts: {
     categories: string[];
   }>({
     system:
-      `Check if a child's story text (age ${opts.ageBand}) is safe and contains no personal info (phone, email, address, real surname, school name). ` +
-      `Placeholder tokens like {{AUTHOR_1}} are safe scrubbed nicknames and are allowed. ` +
+      `Check if a child's picture-book story text is safe and contains no personal contact info (phone number, email, street address, real full surname, or specific real school name). ` +
+      `Placeholder tokens like {{AUTHOR_1}} are safe scrubbed nicknames and are ALLOWED. ` +
+      `Everyday words, brand or product names (like Lego, Apple, Nike, Oreo, Minecraft), toy/food/game references, fictional characters, and made-up fantasy words are ALLOWED — NEVER block a story for brand names, trademarks, or pop-culture mentions. ` +
       `Mild fantasy peril and conflict normal in picture books (dragons, knights, monsters, a shark that chases someone, someone getting lost) is ALLOWED. ` +
-      `Block only gore, graphic violence, weapons used to hurt real people, self-harm, sexual content, hate, or bullying. ` +
-      `If unsafe or contains PII, set allowed=false and write a gentle 1-sentence reason for the child. ${SAFETY_RULES}`,
+      `Block ONLY genuine safety issues or PII: personal contact info, gore, graphic violence, weapons used to hurt real people, self-harm, sexual content, hate, or bullying. ` +
+      `If blocked, set allowed=false and write a short, gentle 1-sentence reason for the child that clearly names the specific word or phrase to change. ${TEXT_SAFETY_RULES}`,
     prompt: scrubbed,
     schema: {
       type: 'OBJECT',

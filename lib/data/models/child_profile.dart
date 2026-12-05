@@ -1,4 +1,4 @@
-import 'package:storypals/app/age_band_config.dart';
+import 'package:bookfort/app/age_band_config.dart';
 
 class ChildAvatar {
   const ChildAvatar(this.key, this.label, this.emoji);
@@ -18,10 +18,54 @@ const childAvatars = <ChildAvatar>[
   ChildAvatar('octopus', 'Octopus', '🐙'),
 ];
 
-ChildAvatar avatarForKey(String key) => childAvatars.firstWhere(
-  (a) => a.key == key,
-  orElse: () => childAvatars.first,
-);
+/// Stored in `children.avatar_key` when a child prefers their initial letter
+/// instead of an emoji icon (zero DB migration required).
+const String kInitialAvatarKey = 'initial';
+
+/// Prefix for user-picked custom emoji avatars stored in `children.avatar_key`.
+const String kCustomEmojiPrefix = 'emoji:';
+
+String customEmojiAvatarKey(String emoji) => '$kCustomEmojiPrefix$emoji';
+
+bool isCustomEmojiAvatar(String key) =>
+    key.startsWith(kCustomEmojiPrefix) &&
+    key.length > kCustomEmojiPrefix.length;
+
+/// Returns the emoji to render for [key], or `null` when [key] represents an
+/// initial-letter avatar.
+String? avatarEmojiForKey(String key) {
+  final trimmed = key.trim();
+  if (trimmed.isEmpty || trimmed == kInitialAvatarKey) return null;
+  if (isCustomEmojiAvatar(trimmed)) {
+    return trimmed.substring(kCustomEmojiPrefix.length);
+  }
+  for (final a in childAvatars) {
+    if (a.key == trimmed) return a.emoji;
+  }
+  // Support raw emoji values if ever stored directly.
+  if (trimmed.runes.any((r) => r > 0x7F)) return trimmed;
+  return null;
+}
+
+ChildAvatar avatarForKey(String key) {
+  final trimmed = key.trim();
+  if (trimmed.isEmpty || trimmed == kInitialAvatarKey) {
+    return const ChildAvatar(kInitialAvatarKey, 'Initial', '✨');
+  }
+  if (isCustomEmojiAvatar(trimmed)) {
+    return ChildAvatar(
+      trimmed,
+      'Custom',
+      trimmed.substring(kCustomEmojiPrefix.length),
+    );
+  }
+  return childAvatars.firstWhere(
+    (a) => a.key == trimmed,
+    orElse: () => trimmed.runes.any((r) => r > 0x7F)
+        ? ChildAvatar(trimmed, 'Custom', trimmed)
+        : const ChildAvatar(kInitialAvatarKey, 'Initial', '✨'),
+  );
+}
 
 class ChildProfile {
   const ChildProfile({
@@ -39,6 +83,8 @@ class ChildProfile {
   final String avatarKey;
   final AgeBand ageBand;
   final String pinHash;
+
+  bool get hasPin => pinHash.isNotEmpty;
 
   ChildAvatar get avatar => avatarForKey(avatarKey);
 

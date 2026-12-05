@@ -192,6 +192,7 @@ erDiagram
   - `my_child_ids()` returns the child IDs where `parent_id = auth.uid()`
   - `can_access_book(book_id)` checks for a `book_members` row whose `child_id` is in `my_child_ids()`
 - Every table's policies reduce to those two checks.
+- `children` `SELECT` RLS is strictly `parent_id = auth.uid()` so `pin_hash`, `parent_id`, and `age_band` are never readable by co-authoring families; shared-book co-author display metadata (`child_id`, `nickname`, `avatar_key`) is fetched via the `list_book_coauthor_profiles` RPC. Within a single family, a child's optional 4-digit `pin_hash` is a local UI convenience lock for siblings sharing a device, not a security boundary.
 - `pages.text` can be updated by clients only when `author_child_id ∈ my_child_ids()` **and** it's that child's turn (or the book is solo).
 - `pages.image_path`, `scene_prompt`, `moderation_status` and everything in `generation_jobs` are **service-role only** (written by Edge Functions).
 - Storage buckets are private, with signed URLs. Path convention: `books/{book_id}/pages/{page_id}.png`. Bucket policies call `can_access_book()`.

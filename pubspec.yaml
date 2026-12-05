@@ -1,5 +1,5 @@
-name: storypals
-description: "StoryPals: kids co-author illustrated books"
+name: bookfort
+description: "BookFort: kids write and illustrate their own picture books"
 publish_to: 'none'
 
 version: 1.0.0+1
@@ -22,6 +22,10 @@ dependencies:
   shared_preferences: ^2.5.6
   http: ^1.6.0
   uuid: ^4.6.0
+  sign_in_with_apple: ^8.2.0
+  purchases_flutter: ^12.1.0
+  url_launcher: ^6.3.3
+  package_info_plus: ^10.2.2
 
 dev_dependencies:
   flutter_test:
@@ -32,6 +36,8 @@ flutter:
   uses-material-design: true
 
   assets:
+    - assets/icon/bookfort_mark.png
+    - assets/icon/launch_illustration.png
     - assets/sample/
     - assets/styles/
 

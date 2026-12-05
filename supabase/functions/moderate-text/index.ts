@@ -1,4 +1,8 @@
-import { HttpError, requireAuthorizedCaller } from '../_shared/auth.ts';
+import {
+  enforceRateLimit,
+  HttpError,
+  requireAuthorizedCaller,
+} from '../_shared/auth.ts';
 import { corsHeaders } from '../_shared/cors.ts';
 import { evaluateTextSafety, scrubNicknames } from '../_shared/moderation.ts';
 
@@ -25,6 +29,8 @@ Deno.serve(async (req) => {
       requireBookAccess: Boolean(bookId),
     });
 
+    await enforceRateLimit(caller.admin, caller.userId, 'moderate-text');
+
     const verdict = await evaluateTextSafety({
       text,
       ageBand,
@@ -36,31 +42,45 @@ Deno.serve(async (req) => {
     });
 
     // If moderating a persisted page row, record the server-verified status only if the
-    // exact text matches (the client sends nickname-scrubbed text, so compare both forms).
+    // exact text and version still match atomically at update time so a concurrent edit
+    // can never inherit an earlier draft's clean verdict.
     if (
       subjectType === 'page' && bookId && subjectId &&
       UUID_RE.test(bookId) && UUID_RE.test(subjectId)
     ) {
-      const { data: dbPage } = await caller.admin
+      const { data: dbPage, error: readErr } = await caller.admin
         .from('pages')
-        .select('text')
+        .select('text, version')
         .eq('id', subjectId)
         .eq('book_id', bookId)
         .maybeSingle();
-      if (dbPage) {
+      if (readErr) {
+        console.error('[moderate-text] failed to read page:', readErr.message);
+      } else if (dbPage) {
         const dbText = String(dbPage.text ?? '');
         const sent = text.trim();
         const matches = sent === dbText.trim() ||
           sent === scrubNicknames(dbText, caller.nicknames).trim();
         if (matches) {
-          await caller.admin
+          let updateQuery = caller.admin
             .from('pages')
             .update({
               moderation_status: verdict.allowed ? 'clean' : 'flagged',
               updated_at: new Date().toISOString(),
             })
             .eq('id', subjectId)
-            .eq('book_id', bookId);
+            .eq('book_id', bookId)
+            .eq('text', dbText);
+          if (typeof dbPage.version === 'number') {
+            updateQuery = updateQuery.eq('version', dbPage.version);
+          }
+          const { error: updateErr } = await updateQuery.select('id');
+          if (updateErr) {
+            console.error(
+              '[moderate-text] failed to update page moderation status:',
+              updateErr.message,
+            );
+          }
         }
       }
     }
@@ -72,11 +92,18 @@ Deno.serve(async (req) => {
     const status = err instanceof HttpError ? err.status : 503;
     const message = err instanceof Error ? err.message : String(err);
     console.error('[moderate-text] error:', status, message);
+    const headers: Record<string, string> = {
+      ...corsHeaders,
+      'Content-Type': 'application/json',
+    };
+    if (err instanceof HttpError && err.retryAfterSeconds) {
+      headers['Retry-After'] = String(Math.ceil(err.retryAfterSeconds));
+    }
     return new Response(
       JSON.stringify({
         allowed: false,
         reason:
-          status === 401 || status === 403
+          status === 401 || status === 403 || status === 429
             ? message
             : 'Safety check is temporarily unavailable. Please try again in a moment.',
         categories: ['moderation_error'],
@@ -84,7 +111,7 @@ Deno.serve(async (req) => {
       }),
       {
         status,
-        headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+        headers,
       },
     );
   }

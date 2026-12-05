@@ -5,6 +5,7 @@ export class HttpError extends Error {
   constructor(
     public readonly status: number,
     message: string,
+    public readonly retryAfterSeconds?: number,
   ) {
     super(message);
     this.name = 'HttpError';
@@ -192,11 +193,69 @@ export async function requireAuthorizedCaller(
   };
 }
 
-async function consumeUsageQuota(
+const FREE_IMAGE_LIMIT = 15;
+const PRO_IMAGE_LIMIT = 100;
+
+async function isParentPro(
+  admin: SupabaseClient,
+  parentId: string,
+): Promise<boolean> {
+  const { data } = await admin
+    .from('subscriptions')
+    .select('plan_tier, status, current_period_ends_at')
+    .eq('parent_id', parentId)
+    .maybeSingle();
+  if (!data || data.plan_tier !== 'pro') return false;
+  if (!['active', 'trialing', 'grace_period'].includes(String(data.status))) {
+    return false;
+  }
+  if (data.current_period_ends_at) {
+    const endsMs = Date.parse(String(data.current_period_ends_at));
+    if (!Number.isNaN(endsMs) && endsMs <= Date.now()) return false;
+  }
+  return true;
+}
+
+function quotaLimitMessage(pro: boolean): string {
+  return pro
+    ? `Monthly BookFort Plus illustration quota (${PRO_IMAGE_LIMIT}) reached for this family account`
+    : `Monthly Free plan illustration quota (${FREE_IMAGE_LIMIT}) reached. Upgrade to BookFort Plus in Settings for ${PRO_IMAGE_LIMIT} illustrations/month.`;
+}
+
+/**
+ * Read-only pre-flight quota check so requests already at their monthly limit
+ * fail fast (429) BEFORE invoking expensive AI generation, without consuming quota.
+ */
+export async function checkUsageQuota(
   admin: SupabaseClient,
   parentId: string,
   cost: number,
 ): Promise<void> {
+  if (cost <= 0) return;
+  const pro = await isParentPro(admin, parentId);
+  const limit = pro ? PRO_IMAGE_LIMIT : FREE_IMAGE_LIMIT;
+  const period = new Date().toISOString().slice(0, 7);
+  const { data: existing, error: selectErr } = await admin
+    .from('usage_quotas')
+    .select('images_used')
+    .eq('parent_id', parentId)
+    .eq('period', period)
+    .maybeSingle();
+  if (selectErr) {
+    throw new HttpError(500, 'Failed to verify usage quota');
+  }
+  const used = existing?.images_used ?? 0;
+  if (used + cost > limit) {
+    throw new HttpError(429, quotaLimitMessage(pro));
+  }
+}
+
+export async function consumeUsageQuota(
+  admin: SupabaseClient,
+  parentId: string,
+  cost: number,
+): Promise<void> {
+  if (cost <= 0) return;
   const { data: allowed, error: rpcErr } = await admin.rpc(
     'consume_usage_quota',
     {
@@ -206,15 +265,15 @@ async function consumeUsageQuota(
   );
   if (!rpcErr && typeof allowed === 'boolean') {
     if (!allowed) {
-      throw new HttpError(
-        429,
-        'Monthly AI generation quota reached for this family account',
-      );
+      const pro = await isParentPro(admin, parentId);
+      throw new HttpError(429, quotaLimitMessage(pro));
     }
     return;
   }
 
   // Fallback check if the RPC has not been migrated yet.
+  const pro = await isParentPro(admin, parentId);
+  const limit = pro ? PRO_IMAGE_LIMIT : FREE_IMAGE_LIMIT;
   const period = new Date().toISOString().slice(0, 7);
   const { data: existing, error: selectErr } = await admin
     .from('usage_quotas')
@@ -226,12 +285,8 @@ async function consumeUsageQuota(
     throw new HttpError(500, 'Failed to verify usage quota');
   }
   const used = existing?.images_used ?? 0;
-  const limit = existing?.images_limit ?? 60;
   if (used + cost > limit) {
-    throw new HttpError(
-      429,
-      'Monthly AI generation quota reached for this family account',
-    );
+    throw new HttpError(429, quotaLimitMessage(pro));
   }
   const { error: upsertErr } = await admin.from('usage_quotas').upsert(
     {
@@ -247,14 +302,129 @@ async function consumeUsageQuota(
   }
 }
 
+/**
+ * Refunds previously consumed quota if a downstream persistence step fails.
+ * Never throws so callers can always surface the primary failure cleanly.
+ */
+export async function refundUsageQuota(
+  admin: SupabaseClient,
+  parentId: string,
+  cost: number,
+): Promise<void> {
+  if (cost <= 0) return;
+  try {
+    const { error: rpcErr } = await admin.rpc('refund_usage_quota', {
+      p_parent_id: parentId,
+      p_cost: cost,
+    });
+    if (!rpcErr) return;
+
+    // Fallback when refund_usage_quota migration has not been applied yet.
+    const period = new Date().toISOString().slice(0, 7);
+    const { data: existing } = await admin
+      .from('usage_quotas')
+      .select('images_used')
+      .eq('parent_id', parentId)
+      .eq('period', period)
+      .maybeSingle();
+    if (!existing || typeof existing.images_used !== 'number') return;
+    await admin
+      .from('usage_quotas')
+      .update({ images_used: Math.max(0, existing.images_used - cost) })
+      .eq('parent_id', parentId)
+      .eq('period', period);
+  } catch (err) {
+    console.error('[auth] failed to refund usage quota:', err);
+  }
+}
+
+export type RateLimitedEndpoint =
+  | 'page-narrate'
+  | 'story-helper'
+  | 'moderate-text'
+  | 'character-generate'
+  | 'page-illustrate';
+
+export const AI_RATE_LIMITS: Record<
+  RateLimitedEndpoint,
+  { perMinute: number; perDay: number; label: string }
+> = {
+  'page-narrate': { perMinute: 15, perDay: 150, label: 'Read-aloud' },
+  'story-helper': { perMinute: 20, perDay: 200, label: 'Story helper' },
+  'moderate-text': { perMinute: 30, perDay: 300, label: 'Safety check' },
+  'character-generate': { perMinute: 10, perDay: 60, label: 'Character art' },
+  'page-illustrate': { perMinute: 10, perDay: 100, label: 'Page illustration' },
+};
+
+/**
+ * Enforces an atomic per-parent burst (per-minute) + daily rate limit before
+ * calling paid Vertex AI models. Normal family usage stays well below these
+ * caps while scripted abuse is blocked with HTTP 429.
+ */
+export async function enforceRateLimit(
+  admin: SupabaseClient,
+  parentId: string,
+  endpoint: RateLimitedEndpoint,
+): Promise<void> {
+  const cfg = AI_RATE_LIMITS[endpoint];
+  const { data, error } = await admin.rpc('consume_ai_rate_limit', {
+    p_parent_id: parentId,
+    p_endpoint: endpoint,
+    p_per_minute: cfg.perMinute,
+    p_per_day: cfg.perDay,
+  });
+
+  if (error) {
+    console.error(`[rate-limit] RPC error for ${endpoint}:`, error.message);
+    throw new HttpError(
+      503,
+      'Service is briefly busy. Please try again in a moment.',
+    );
+  }
+
+  if (data && typeof data === 'object' && data.allowed === true) {
+    return;
+  }
+
+  if (data && typeof data === 'object' && data.allowed === false) {
+    const win = String(data.window ?? 'minute');
+    const retryAfter = Number(data.retry_after_seconds ?? 60);
+    const friendly =
+      win === 'day'
+        ? `${cfg.label} reached today's family limit. Please try again tomorrow.`
+        : `${cfg.label} is taking a quick breather. Please wait a moment and try again.`;
+    throw new HttpError(
+      429,
+      friendly,
+      Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter : 60,
+    );
+  }
+
+  console.error(
+    `[rate-limit] Unexpected RPC payload for ${endpoint}:`,
+    JSON.stringify(data),
+  );
+  throw new HttpError(
+    503,
+    'Service is briefly busy. Please try again in a moment.',
+  );
+}
+
 export function errorResponse(err: unknown, extra: Record<string, unknown> = {}): Response {
   const status = err instanceof HttpError ? err.status : 400;
   const message = err instanceof Error ? err.message : String(err);
+  const headers: Record<string, string> = {
+    ...corsHeaders,
+    'Content-Type': 'application/json',
+  };
+  if (err instanceof HttpError && err.retryAfterSeconds) {
+    headers['Retry-After'] = String(Math.ceil(err.retryAfterSeconds));
+  }
   return new Response(
     JSON.stringify({ error: message, ...extra }),
     {
       status,
-      headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+      headers,
     },
   );
 }

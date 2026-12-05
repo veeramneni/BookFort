@@ -1,5 +1,5 @@
-import 'package:storypals/app/age_band_config.dart';
-import 'package:storypals/data/models/book_models.dart';
+import 'package:bookfort/app/age_band_config.dart';
+import 'package:bookfort/data/models/book_models.dart';
 
 /// A real, AI-illustrated example book (generated during the Phase 0 spike
 /// with Gemini on Vertex AI) so the bookshelf never starts empty.
@@ -111,3 +111,32 @@ StoryPage _p(int n, String author, String text, List<String> chars) => StoryPage
   moderatedText: text,
   status: GenStatus.ready,
 );
+
+const Map<String, String> _bundledSamplePageTexts = {
+  'sample-page-1':
+      'Pip the dragon lived in a cave at the bottom of a big hill. Every night when the sun went down he hid under his blanket because he was scared of the dark.',
+  'sample-page-2':
+      'One night Biscuit zoomed down from the sky with his jetpack. "Pip! The moon fell out of the sky and landed in the forest!" he yelled.',
+  'sample-page-3':
+      'Pip was really scared but he wrapped his yellow scarf tight and followed Biscuit into the dark forest.',
+  'sample-page-4':
+      'In the middle of the forest they found Captain Ollie sitting next to a glowing round thing. "That is not the moon," said Ollie. "It is a baby star and it is lost."',
+  'sample-page-5':
+      'Biscuit\'s jetpack was out of fuel. So Pip flapped his tiny wings as hard as he could and lifted the star higher and higher.',
+  'sample-page-6':
+      'The baby star floated back into the sky and twinkled at them. Pip wasn\'t scared of the dark anymore, because now he had a star friend watching over him.',
+};
+
+/// Returns the bundled pre-generated Gemini TTS asset path for an unmodified
+/// page of the sample book (`The Moon Dragon`), or `null` otherwise.
+String? bundledSampleAudioAsset({
+  required String bookId,
+  required String pageId,
+  required String text,
+}) {
+  if (bookId != 'sample-moon-dragon') return null;
+  final expected = _bundledSamplePageTexts[pageId];
+  if (expected == null || expected != text.trim()) return null;
+  final pageNum = pageId.replaceFirst('sample-page-', '');
+  return 'assets/sample/page_$pageNum.m4a';
+}

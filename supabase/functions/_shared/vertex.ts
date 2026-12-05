@@ -16,7 +16,10 @@ export const ART_STYLES: Record<string, string> = {
 };
 
 export const SAFETY_RULES =
-  'Audience: children ages 5-13. Friendly, gentle, age-appropriate: no gore, no weapons used to hurt, no real people, no brands, no text or letters.';
+  'Audience: children ages 5-13. Friendly, gentle, age-appropriate: no gore, no weapons used to hurt, no real people, no corporate logos or trademarks, no text or letters.';
+
+export const TEXT_SAFETY_RULES =
+  'Audience: children ages 5-13. Friendly, gentle, age-appropriate: no gore, no graphic violence, no weapons used to hurt real people, no hate, no bullying, no self-harm, no sexual content, and no personal contact info.';
 
 function endpointUrl(model: string): string {
   const sa = getServiceAccount();

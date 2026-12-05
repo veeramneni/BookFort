@@ -2,19 +2,77 @@ import 'package:flutter/material.dart';
 import 'package:flutter_animate/flutter_animate.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
-import 'package:storypals/app/theme.dart';
-import 'package:storypals/core/feature_flags.dart';
-import 'package:storypals/core/parental_gate_dialog.dart';
-import 'package:storypals/core/pin_dialog.dart';
-import 'package:storypals/data/models/book_models.dart';
-import 'package:storypals/data/models/child_profile.dart';
-import 'package:storypals/features/book/library_providers.dart';
-import 'package:storypals/features/family/family_providers.dart';
-import 'package:storypals/ui/book_cover.dart';
-import 'package:storypals/ui/components.dart';
+import 'package:supabase_flutter/supabase_flutter.dart';
+import 'package:bookfort/app/theme.dart';
+import 'package:bookfort/core/env.dart';
+import 'package:bookfort/core/feature_flags.dart';
+import 'package:bookfort/core/parental_gate_dialog.dart';
+import 'package:bookfort/core/pin_dialog.dart';
+import 'package:bookfort/data/models/book_models.dart';
+import 'package:bookfort/data/models/child_profile.dart';
+import 'package:bookfort/features/book/library_providers.dart';
+import 'package:bookfort/features/family/family_providers.dart';
+import 'package:bookfort/ui/book_cover.dart';
+import 'package:bookfort/ui/components.dart';
 
-class KidHomeScreen extends ConsumerWidget {
+class KidHomeScreen extends ConsumerStatefulWidget {
   const KidHomeScreen({super.key});
+
+  @override
+  ConsumerState<KidHomeScreen> createState() => _KidHomeScreenState();
+}
+
+class _KidHomeScreenState extends ConsumerState<KidHomeScreen>
+    with WidgetsBindingObserver {
+  RealtimeChannel? _booksChannel;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    if (AppEnv.remote) {
+      _subscribeToTurnUpdates();
+    }
+  }
+
+  void _subscribeToTurnUpdates() {
+    try {
+      final client = ref.read(supabaseClientProvider);
+      _booksChannel = client
+          .channel('kid-shelf-turn-updates')
+          .onPostgresChanges(
+            event: PostgresChangeEvent.update,
+            schema: 'public',
+            table: 'books',
+            callback: (_) {
+              if (mounted) {
+                ref.read(libraryProvider.notifier).refresh();
+              }
+            },
+          )
+          .subscribe();
+    } catch (_) {
+      // Realtime optional; manual refresh & lifecycle resume still work.
+    }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed && AppEnv.remote && mounted) {
+      ref.read(libraryProvider.notifier).refresh();
+    }
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    if (_booksChannel != null) {
+      try {
+        ref.read(supabaseClientProvider).removeChannel(_booksChannel!);
+      } catch (_) {}
+    }
+    super.dispose();
+  }
 
   Future<void> _exitKidMode(BuildContext context, WidgetRef ref) async {
     if (!kEnableParentalGates) {
@@ -31,35 +89,48 @@ class KidHomeScreen extends ConsumerWidget {
   }
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  Widget build(BuildContext context) {
     final child = ref.watch(activeKidProvider);
     final kids = ref.watch(childrenProvider);
-    final books = ref.watch(libraryProvider);
+    final allBooks = ref.watch(libraryProvider);
     if (child == null) return const SizedBox.shrink();
+
+    // Filter the kid's bookshelf to books they author (plus the shared sample book).
+    // The full family library remains visible in Parent Studio.
+    final books = allBooks
+        .where(
+          (b) => b.isSample || b.authors.any((a) => a.childId == child.id),
+        )
+        .toList();
 
     final featured = books.isNotEmpty ? books.first : null;
     final t = Theme.of(context).textTheme;
-    final wide = MediaQuery.sizeOf(context).width >= 600;
+    final width = MediaQuery.sizeOf(context).width;
+    final wide = width >= 600;
+    final compact = width < 480;
+    final ultraCompact = width < 380;
+    final isRemote = ref.watch(isRemoteModeProvider);
 
     return Scaffold(
       appBar: AppBar(
         toolbarHeight: 72,
+        titleSpacing: compact ? 12 : null,
         title: Row(
           children: [
-            KidAvatar.child(child, size: 44, ring: true),
-            const SizedBox(width: 12),
+            KidAvatar.child(child, size: compact ? 38 : 44, ring: true),
+            SizedBox(width: compact ? 8 : 10),
             Expanded(
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Text(
                     '${child.nickname}\'s Bookshelf',
-                    style: t.titleLarge,
+                    style: compact ? t.titleMedium : t.titleLarge,
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                   ),
                   Text(
-                    'Young Author Studio · Ages ${child.ageBand.code}',
+                    compact ? 'Story Studio' : 'Young Author Studio',
                     style: t.bodySmall,
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
@@ -70,11 +141,29 @@ class KidHomeScreen extends ConsumerWidget {
           ],
         ),
         actions: [
+          if (isRemote)
+            IconButton(
+              tooltip: 'Check for friend updates',
+              visualDensity: compact ? VisualDensity.compact : null,
+              onPressed: () async {
+                await ref.read(libraryProvider.notifier).refresh();
+                if (context.mounted) {
+                  showSpToast(
+                    context,
+                    'Bookshelf refreshed!',
+                    icon: Icons.sync_rounded,
+                  );
+                }
+              },
+              icon: const Icon(Icons.refresh_rounded),
+            ),
           if (kids.length > 1)
             PopupMenuButton<ChildProfile>(
               tooltip: 'Switch young author',
               onSelected: (next) async {
-                if (kEnableParentalGates && next.id != child.id) {
+                if (kEnableParentalGates &&
+                    next.id != child.id &&
+                    next.hasPin) {
                   if (!await showPinDialog(context, next)) return;
                 }
                 ref.read(activeKidProvider.notifier).enter(next);
@@ -85,31 +174,58 @@ class KidHomeScreen extends ConsumerWidget {
                     value: k,
                     child: Row(
                       children: [
-                        Text(
-                          k.avatar.emoji,
-                          style: const TextStyle(fontSize: 22),
-                        ),
+                        KidAvatar.child(k, size: 28),
                         const SizedBox(width: 10),
-                        Text('Switch to ${k.nickname} (${k.ageBand.code})'),
+                        Text('Switch to ${k.nickname}'),
                       ],
                     ),
                   ),
               ],
-              child: Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 8),
-                child: Pill(
-                  label: wide ? 'Switch Author' : 'Switch',
-                  icon: Icons.swap_horiz_rounded,
-                  color: SpColors.coral,
-                ),
-              ),
+              child: compact
+                  ? const Padding(
+                      padding: EdgeInsets.all(6),
+                      child: Icon(
+                        Icons.swap_horiz_rounded,
+                        color: SpColors.coral,
+                      ),
+                    )
+                  : Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 6,
+                        vertical: 8,
+                      ),
+                      child: Pill(
+                        label: wide ? 'Switch Author' : 'Switch',
+                        icon: Icons.swap_horiz_rounded,
+                        color: SpColors.coral,
+                      ),
+                    ),
             ),
-          TextButton.icon(
-            onPressed: () => _exitKidMode(context, ref),
-            icon: const Icon(Icons.tune_rounded, size: 18),
-            label: Text(wide ? 'Parent Mode' : 'Parent'),
-          ),
-          const SizedBox(width: 6),
+          if (ultraCompact)
+            IconButton(
+              tooltip: 'Parent Mode',
+              visualDensity: VisualDensity.compact,
+              onPressed: () => _exitKidMode(context, ref),
+              icon: const Icon(Icons.tune_rounded),
+            )
+          else
+            TextButton.icon(
+              style: compact
+                  ? TextButton.styleFrom(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 6,
+                        vertical: 6,
+                      ),
+                      minimumSize: Size.zero,
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      textStyle: t.labelMedium,
+                    )
+                  : null,
+              onPressed: () => _exitKidMode(context, ref),
+              icon: Icon(Icons.tune_rounded, size: compact ? 16 : 18),
+              label: Text(wide ? 'Parent Mode' : 'Parent'),
+            ),
+          const SizedBox(width: 4),
         ],
       ),
       floatingActionButton: FloatingActionButton.extended(
@@ -117,7 +233,7 @@ class KidHomeScreen extends ConsumerWidget {
         foregroundColor: Colors.white,
         onPressed: () => context.push('/kid/new-book'),
         icon: const Icon(Icons.auto_fix_high_rounded),
-        label: const Text('Start a New Story'),
+        label: const Text('Start a New Book'),
       ),
       body: Center(
         child: ConstrainedBox(
@@ -128,7 +244,8 @@ class KidHomeScreen extends ConsumerWidget {
               if (ref.watch(syncErrorProvider) != null) ...[
                 _SyncBanner(
                   message: ref.watch(syncErrorProvider)!,
-                  onRetry: () => ref.read(libraryProvider.notifier).refresh(),
+                  onRetry: () =>
+                      ref.read(libraryProvider.notifier).retryPendingSync(),
                 ),
                 const SizedBox(height: 12),
               ],
@@ -145,15 +262,10 @@ class KidHomeScreen extends ConsumerWidget {
                     .slideY(begin: 0.04, curve: Curves.easeOut),
                 const SizedBox(height: 28),
               ],
-              SectionTitle(
+              const SectionTitle(
                 'Your Illustrated Books',
                 subtitle:
                     '100% written by kids — Hoot only asks questions and paints!',
-                trailing: FilledButton.tonalIcon(
-                  onPressed: () => context.push('/kid/new-book'),
-                  icon: const Icon(Icons.add_rounded),
-                  label: const Text('New Book'),
-                ),
               ),
               const SizedBox(height: 16),
               LayoutBuilder(
@@ -215,6 +327,14 @@ class _FeaturedBanner extends StatelessWidget {
     final isMyTurn =
         book.turnMode == TurnMode.takeTurns &&
         book.currentTurnChildId == activeChild.id;
+    final turnAuthor = book.currentTurnChildId == null
+        ? null
+        : book.authorById(book.currentTurnChildId!);
+    final waitingForFriend =
+        book.isCollaborative &&
+        book.turnMode == TurnMode.takeTurns &&
+        !isMyTurn &&
+        turnAuthor != null;
 
     return SpCard(
       padding: const EdgeInsets.all(22),
@@ -245,6 +365,12 @@ class _FeaturedBanner extends StatelessWidget {
                       label: 'Your Turn!',
                       icon: Icons.bolt_rounded,
                       color: SpColors.coral,
+                    ),
+                  if (waitingForFriend)
+                    Pill(
+                      label: 'Waiting for ${turnAuthor.nickname}',
+                      icon: Icons.hourglass_top_rounded,
+                      color: SpColors.sky,
                     ),
                 ],
               ),
@@ -328,12 +454,19 @@ class _ShelfBookCard extends ConsumerWidget {
   final Book book;
 
   Future<void> _confirmDelete(BuildContext context, WidgetRef ref) async {
+    if (kEnableParentalGates) {
+      final gateOk = await showParentalGateDialog(
+        context,
+        reason: 'Ask a parent to solve this to delete "${book.title}":',
+      );
+      if (!gateOk || !context.mounted) return;
+    }
     final ok = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
         title: Text('Delete "${book.title}"?'),
         content: const Text(
-          'This removes the whole book, its pages and characters.',
+          'This permanently removes the whole book, its pages and characters.',
         ),
         actions: [
           TextButton(

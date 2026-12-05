@@ -1,6 +1,10 @@
 import {
+  checkUsageQuota,
+  consumeUsageQuota,
+  enforceRateLimit,
   errorResponse,
   HttpError,
+  refundUsageQuota,
   requireAuthorizedCaller,
   sanitizeId,
 } from '../_shared/auth.ts';
@@ -46,12 +50,15 @@ Deno.serve(async (req) => {
       : undefined;
     const styleText = ART_STYLES[styleId] ?? ART_STYLES.watercolor;
 
-    // 1. Authenticate caller, check parental consent, verify book membership, and consume 1 image quota unit.
+    // 1. Authenticate caller, check parental consent, and verify book membership
+    // without spending quota yet (quota is consumed only after validation,
+    // generation, and upload succeed).
     const caller = await requireAuthorizedCaller(req, {
       bookId,
       requireBookAccess: true,
-      quotaCost: 1,
     });
+
+    await enforceRateLimit(caller.admin, caller.userId, 'character-generate');
 
     // 2. Enforce privacy (PII + nickname scrubbing) and explicit moderation on character fields.
     const combinedRaw = [rawName, rawSpecies, rawKidDesc, rawExtra]
@@ -85,6 +92,10 @@ Deno.serve(async (req) => {
     const kidDesc = scrubNicknames(rawKidDesc, caller.nicknames);
     const extra = scrubNicknames(rawExtra, caller.nicknames);
 
+    // 3. Pre-flight quota check (read-only) so exhausted accounts fail fast
+    // before invoking Vertex AI without charging failed generations.
+    await checkUsageQuota(caller.admin, caller.userId, 1);
+
     const spec = await vertexGenerateJson<{
       visual_description: string;
       palette: string[];
@@ -113,16 +124,40 @@ Deno.serve(async (req) => {
 
     const fileId = characterId ?? crypto.randomUUID();
     const path = `books/${bookId}/characters/${fileId}-${Date.now()}.png`;
-    await caller.admin.storage.from('book-images').upload(path, img.bytes, {
-      contentType: img.mimeType,
-      upsert: true,
-    });
-    const { data: signed } = await caller.admin.storage
+    const { error: uploadErr } = await caller.admin.storage
+      .from('book-images')
+      .upload(path, img.bytes, {
+        contentType: img.mimeType,
+        upsert: true,
+      });
+    if (uploadErr) {
+      throw new HttpError(
+        500,
+        `Failed to upload character sheet: ${uploadErr.message}`,
+      );
+    }
+
+    const { data: signed, error: signErr } = await caller.admin.storage
       .from('book-images')
       .createSignedUrl(path, 60 * 60 * 24 * 7);
+    if (signErr || !signed?.signedUrl) {
+      await caller.admin.storage.from('book-images').remove([path]).catch(() => {});
+      throw new HttpError(
+        500,
+        `Failed to create signed URL for character sheet: ${signErr?.message ?? 'missing signed URL'}`,
+      );
+    }
+
+    // 4. Consume quota atomically now that validation, generation, and upload succeeded.
+    try {
+      await consumeUsageQuota(caller.admin, caller.userId, 1);
+    } catch (quotaErr) {
+      await caller.admin.storage.from('book-images').remove([path]).catch(() => {});
+      throw quotaErr;
+    }
 
     if (characterId && UUID_RE.test(bookId) && UUID_RE.test(characterId)) {
-      await caller.admin
+      const { data: updatedChars, error: charUpdateErr } = await caller.admin
         .from('characters')
         .update({
           locked_description: spec,
@@ -130,7 +165,18 @@ Deno.serve(async (req) => {
           status: 'succeeded',
         })
         .eq('id', characterId)
-        .eq('book_id', bookId);
+        .eq('book_id', bookId)
+        .select('id');
+      if (charUpdateErr || !updatedChars || updatedChars.length === 0) {
+        await caller.admin.storage.from('book-images').remove([path]).catch(() => {});
+        await refundUsageQuota(caller.admin, caller.userId, 1);
+        throw new HttpError(
+          500,
+          charUpdateErr
+            ? `Failed to persist character sheet: ${charUpdateErr.message}`
+            : 'Character could not be found to save reference sheet',
+        );
+      }
     }
 
     return new Response(
@@ -138,7 +184,7 @@ Deno.serve(async (req) => {
         visual_description: spec.visual_description,
         palette: spec.palette,
         image_path: path,
-        image_url: signed?.signedUrl ?? '',
+        image_url: signed.signedUrl,
       }),
       { headers: { ...corsHeaders, 'Content-Type': 'application/json' } },
     );

@@ -17,8 +17,14 @@ supabase secrets set \
   VERTEX_IMAGE_MODEL="gemini-3.1-flash-image" \
   VERTEX_TTS_MODEL="gemini-2.5-flash-tts"
 
-for fn in story-helper moderate-text character-generate page-illustrate page-narrate; do
+for fn in story-helper moderate-text character-generate page-illustrate page-narrate delete-book sync-subscription; do
   supabase functions deploy "$fn"
 done
 
-echo "All 5 StoryPals Edge Functions deployed with JWT verification enabled."
+# RevenueCat webhook verifies its own shared secret header (REVENUECAT_WEBHOOK_SECRET).
+supabase functions deploy revenuecat-webhook --no-verify-jwt
+
+# Scheduled maintenance sweep verifies SUPABASE_SERVICE_ROLE_KEY or MAINTENANCE_SECRET.
+supabase functions deploy storage-maintenance --no-verify-jwt
+
+echo "All 9 BookFort Edge Functions deployed."

@@ -1,13 +1,14 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
-import 'package:storypals/app/theme.dart';
-import 'package:storypals/data/models/book_models.dart';
-import 'package:storypals/features/book/library_providers.dart';
-import 'package:storypals/features/family/family_providers.dart';
-import 'package:storypals/ui/components.dart';
-import 'package:storypals/ui/illustration_frame.dart';
-import 'package:storypals/ui/voice_button.dart';
+import 'package:bookfort/app/theme.dart';
+import 'package:bookfort/data/models/book_models.dart';
+import 'package:bookfort/features/book/library_providers.dart';
+import 'package:bookfort/features/family/family_providers.dart';
+import 'package:bookfort/ui/components.dart';
+import 'package:bookfort/ui/history_sheet.dart';
+import 'package:bookfort/ui/illustration_frame.dart';
+import 'package:bookfort/ui/voice_button.dart';
 
 class _CharacterIdea {
   const _CharacterIdea({
@@ -58,6 +59,7 @@ class _CharacterStudioScreenState extends ConsumerState<CharacterStudioScreen> {
   final _speciesController = TextEditingController();
   final _descController = TextEditingController();
   String? _error;
+  bool _saving = false;
 
   @override
   void dispose() {
@@ -68,6 +70,7 @@ class _CharacterStudioScreenState extends ConsumerState<CharacterStudioScreen> {
   }
 
   void _fillCharacterIdea(_CharacterIdea idea) {
+    if (_saving) return;
     setState(() {
       _nameController.text = idea.name;
       _speciesController.text = idea.species;
@@ -77,29 +80,56 @@ class _CharacterStudioScreenState extends ConsumerState<CharacterStudioScreen> {
   }
 
   Future<void> _addCharacter(String authorId) async {
-    final name = _nameController.text.trim();
-    final species = _speciesController.text.trim();
-    final desc = _descController.text.trim();
+    if (_saving) return;
+    final submittedName = _nameController.text;
+    final submittedSpecies = _speciesController.text;
+    final submittedDesc = _descController.text;
+    final name = submittedName.trim();
+    final species = submittedSpecies.trim();
+    final desc = submittedDesc.trim();
     if (name.isEmpty || desc.isEmpty) {
       setState(() => _error = 'Give your character a name and description!');
       return;
     }
-    setState(() => _error = null);
-    _nameController.clear();
-    _speciesController.clear();
-    _descController.clear();
+    setState(() {
+      _error = null;
+      _saving = true;
+    });
 
-    final err = await ref
-        .read(libraryProvider.notifier)
-        .addCharacter(
-          bookId: widget.bookId,
-          name: name,
-          species: species.isEmpty ? 'Adventurer' : species,
-          description: desc,
-          createdBy: authorId,
-        );
-    if (err != null && mounted && (ModalRoute.of(context)?.isCurrent ?? true)) {
-      showSpToast(context, err, icon: Icons.info_outline_rounded);
+    try {
+      final err = await ref
+          .read(libraryProvider.notifier)
+          .addCharacter(
+            bookId: widget.bookId,
+            name: name,
+            species: species.isEmpty ? 'Adventurer' : species,
+            description: desc,
+            createdBy: authorId,
+            onSaved: () {
+              if (!mounted) return;
+              // Only clear each field if it still holds the submitted value, so
+              // newer input can never be erased by an earlier slow save.
+              if (_nameController.text == submittedName) {
+                _nameController.clear();
+              }
+              if (_speciesController.text == submittedSpecies) {
+                _speciesController.clear();
+              }
+              if (_descController.text == submittedDesc) {
+                _descController.clear();
+              }
+              setState(() => _saving = false);
+            },
+          );
+      if (err != null &&
+          mounted &&
+          (ModalRoute.of(context)?.isCurrent ?? true)) {
+        showSpToast(context, err, icon: Icons.info_outline_rounded);
+      }
+    } finally {
+      if (mounted && _saving) {
+        setState(() => _saving = false);
+      }
     }
   }
 
@@ -108,31 +138,10 @@ class _CharacterStudioScreenState extends ConsumerState<CharacterStudioScreen> {
     Book book,
     BookCharacter character,
   ) async {
-    final controller = TextEditingController();
     final detail = await showDialog<String>(
       context: context,
-      builder: (context) => AlertDialog(
-        title: Text('Add a Detail to ${character.name}'),
-        content: TextField(
-          controller: controller,
-          autofocus: true,
-          decoration: const InputDecoration(
-            labelText: 'One fun detail (e.g. wears red boots)',
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(context).pop(),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.of(context).pop(controller.text.trim()),
-            child: const Text('Add & Repaint'),
-          ),
-        ],
-      ),
+      builder: (_) => _AddCharacterDetailDialog(characterName: character.name),
     );
-    controller.dispose();
     if (detail != null && detail.isNotEmpty) {
       final notifier = ref.read(libraryProvider.notifier);
       notifier.addCharacterDetail(book.id, character.id, detail);
@@ -176,26 +185,40 @@ class _CharacterStudioScreenState extends ConsumerState<CharacterStudioScreen> {
       );
     }
 
-    final wide = MediaQuery.sizeOf(context).width >= 600;
+    final width = MediaQuery.sizeOf(context).width;
+    final wide = width >= 600;
+    final compact = width < 440;
     final t = Theme.of(context).textTheme;
 
     return Scaffold(
       appBar: AppBar(
+        titleSpacing: compact ? 4 : null,
         title: Text(
           wide
               ? '${book.title} · Character Workshop'
-              : 'Characters · ${book.title}',
+              : (compact ? 'Characters' : 'Characters · ${book.title}'),
+          maxLines: 1,
+          softWrap: false,
           overflow: TextOverflow.ellipsis,
         ),
         actions: [
           if (!book.isSample)
             IconButton(
+              tooltip: 'Story Log & History',
+              visualDensity: compact ? VisualDensity.compact : null,
+              onPressed: () => showBookHistorySheet(context, ref, book.id),
+              icon: const Icon(Icons.history_rounded),
+            ),
+          if (!book.isSample)
+            IconButton(
               tooltip: 'Edit Title & Story Idea',
+              visualDensity: compact ? VisualDensity.compact : null,
               onPressed: () => showEditBookMetaDialog(context, ref, book),
               icon: const Icon(Icons.edit_outlined),
             ),
           IconButton(
             tooltip: 'Back to Bookshelf',
+            visualDensity: compact ? VisualDensity.compact : null,
             onPressed: () => context.go('/kid'),
             icon: const Icon(Icons.home_rounded),
           ),
@@ -204,7 +227,12 @@ class _CharacterStudioScreenState extends ConsumerState<CharacterStudioScreen> {
       ),
       bottomNavigationBar: SafeArea(
         child: Container(
-          padding: const EdgeInsets.fromLTRB(20, 12, 20, 14),
+          padding: EdgeInsets.fromLTRB(
+            compact ? 14 : 20,
+            12,
+            compact ? 14 : 20,
+            14,
+          ),
           decoration: const BoxDecoration(
             color: SpColors.card,
             border: Border(top: BorderSide(color: SpColors.line, width: 1.5)),
@@ -221,9 +249,21 @@ class _CharacterStudioScreenState extends ConsumerState<CharacterStudioScreen> {
             children: [
               Flexible(
                 child: OutlinedButton.icon(
+                  style: compact
+                      ? OutlinedButton.styleFrom(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 14,
+                            vertical: 12,
+                          ),
+                        )
+                      : null,
                   onPressed: () => context.go('/kid'),
                   icon: const Icon(Icons.auto_stories_rounded, size: 18),
-                  label: const Text('Bookshelf'),
+                  label: const Text(
+                    'Bookshelf',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
                 ),
               ),
               const SizedBox(width: 10),
@@ -232,10 +272,20 @@ class _CharacterStudioScreenState extends ConsumerState<CharacterStudioScreen> {
                   style: FilledButton.styleFrom(
                     backgroundColor: SpColors.grape,
                     foregroundColor: Colors.white,
+                    padding: compact
+                        ? const EdgeInsets.symmetric(
+                            horizontal: 14,
+                            vertical: 12,
+                          )
+                        : null,
                   ),
                   onPressed: () => context.go('/kid/book/${book.id}/write'),
-                  icon: const Icon(Icons.edit_note_rounded),
-                  label: const Text('Write Story Pages'),
+                  icon: const Icon(Icons.edit_note_rounded, size: 18),
+                  label: const Text(
+                    'Write Story Pages',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
                 ),
               ),
             ],
@@ -281,7 +331,9 @@ class _CharacterStudioScreenState extends ConsumerState<CharacterStudioScreen> {
                           ),
                           for (final idea in _characterIdeas)
                             Pressable(
-                              onTap: () => _fillCharacterIdea(idea),
+                              onTap: _saving
+                                  ? null
+                                  : () => _fillCharacterIdea(idea),
                               child: Container(
                                 padding: const EdgeInsets.symmetric(
                                   horizontal: 12,
@@ -310,6 +362,7 @@ class _CharacterStudioScreenState extends ConsumerState<CharacterStudioScreen> {
                             Expanded(
                               child: TextField(
                                 controller: _nameController,
+                                enabled: !_saving,
                                 decoration: const InputDecoration(
                                   labelText: 'Character Name (e.g. Pip)',
                                   prefixIcon: Icon(
@@ -323,6 +376,7 @@ class _CharacterStudioScreenState extends ConsumerState<CharacterStudioScreen> {
                             Expanded(
                               child: TextField(
                                 controller: _speciesController,
+                                enabled: !_saving,
                                 decoration: const InputDecoration(
                                   labelText:
                                       'Who are they? (e.g. Purple Dragon)',
@@ -338,6 +392,7 @@ class _CharacterStudioScreenState extends ConsumerState<CharacterStudioScreen> {
                       else ...[
                         TextField(
                           controller: _nameController,
+                          enabled: !_saving,
                           decoration: const InputDecoration(
                             labelText: 'Character Name (e.g. Pip)',
                             prefixIcon: Icon(
@@ -349,6 +404,7 @@ class _CharacterStudioScreenState extends ConsumerState<CharacterStudioScreen> {
                         const SizedBox(height: 12),
                         TextField(
                           controller: _speciesController,
+                          enabled: !_saving,
                           decoration: const InputDecoration(
                             labelText: 'Who are they? (e.g. Purple Dragon)',
                             prefixIcon: Icon(
@@ -365,6 +421,7 @@ class _CharacterStudioScreenState extends ConsumerState<CharacterStudioScreen> {
                           Expanded(
                             child: TextField(
                               controller: _descController,
+                              enabled: !_saving,
                               maxLines: 2,
                               decoration: InputDecoration(
                                 labelText:
@@ -378,11 +435,8 @@ class _CharacterStudioScreenState extends ConsumerState<CharacterStudioScreen> {
                           const SizedBox(width: 12),
                           VoiceButton(
                             label: 'Speak',
-                            onText: (words) {
-                              final cur = _descController.text.trim();
-                              _descController.text =
-                                  cur.isEmpty ? words : '$cur $words';
-                            },
+                            controller: _descController,
+                            enabled: !_saving,
                           ),
                         ],
                       ),
@@ -392,10 +446,24 @@ class _CharacterStudioScreenState extends ConsumerState<CharacterStudioScreen> {
                           backgroundColor: SpColors.grape,
                           foregroundColor: Colors.white,
                         ),
-                        onPressed: () =>
-                            _addCharacter(activeKid?.id ?? 'kid-maya'),
-                        icon: const Icon(Icons.auto_awesome_rounded),
-                        label: const Text('Lock & Paint Character Sheet'),
+                        onPressed: _saving
+                            ? null
+                            : () => _addCharacter(activeKid?.id ?? 'kid-maya'),
+                        icon: _saving
+                            ? const SizedBox(
+                                width: 18,
+                                height: 18,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 2,
+                                  color: Colors.white,
+                                ),
+                              )
+                            : const Icon(Icons.auto_awesome_rounded),
+                        label: Text(
+                          _saving
+                              ? 'Saving Character…'
+                              : 'Lock & Paint Character Sheet',
+                        ),
                       ),
                     ],
                   ),
@@ -545,6 +613,49 @@ class _CharacterStudioScreenState extends ConsumerState<CharacterStudioScreen> {
           ),
         ),
       ),
+    );
+  }
+}
+
+class _AddCharacterDetailDialog extends StatefulWidget {
+  const _AddCharacterDetailDialog({required this.characterName});
+  final String characterName;
+
+  @override
+  State<_AddCharacterDetailDialog> createState() =>
+      _AddCharacterDetailDialogState();
+}
+
+class _AddCharacterDetailDialogState extends State<_AddCharacterDetailDialog> {
+  final _controller = TextEditingController();
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  void _submit() => Navigator.of(context).pop(_controller.text.trim());
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: Text('Add a Detail to ${widget.characterName}'),
+      content: TextField(
+        controller: _controller,
+        autofocus: true,
+        decoration: const InputDecoration(
+          labelText: 'One fun detail (e.g. wears red boots)',
+        ),
+        onSubmitted: (_) => _submit(),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('Cancel'),
+        ),
+        FilledButton(onPressed: _submit, child: const Text('Add & Repaint')),
+      ],
     );
   }
 }

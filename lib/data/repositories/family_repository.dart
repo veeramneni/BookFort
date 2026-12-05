@@ -1,9 +1,9 @@
 import 'package:supabase_flutter/supabase_flutter.dart';
-import 'package:storypals/app/age_band_config.dart';
-import 'package:storypals/core/pin_hasher.dart';
-import 'package:storypals/data/models/book_models.dart';
-import 'package:storypals/data/models/child_profile.dart';
-import 'package:storypals/data/models/parent_profile.dart';
+import 'package:bookfort/app/age_band_config.dart';
+import 'package:bookfort/core/pin_hasher.dart';
+import 'package:bookfort/data/models/book_models.dart';
+import 'package:bookfort/data/models/child_profile.dart';
+import 'package:bookfort/data/models/parent_profile.dart';
 
 class FamilyRepository {
   FamilyRepository(this._client);
@@ -20,7 +20,16 @@ class FamilyRepository {
       return ParentProfile.fromJson(existing);
     }
 
-    final fallbackName = (user.email ?? 'Parent').split('@').first;
+    final metaName = (user.userMetadata?['full_name'] as String? ?? '').trim();
+    final email = (user.email ?? '').trim();
+    final isPrivateRelay = email.toLowerCase().endsWith(
+      '@privaterelay.appleid.com',
+    );
+    final fallbackName = metaName.isNotEmpty
+        ? metaName
+        : (!isPrivateRelay && email.contains('@')
+              ? email.split('@').first
+              : 'Grown-up');
     final inserted = await _client
         .from('parents')
         .insert({'id': user.id, 'display_name': fallbackName})
@@ -41,17 +50,38 @@ class FamilyRepository {
     return ParentProfile.fromJson(row);
   }
 
-  /// Family-beta consent: records an allow-list-gated attestation server-side.
+  /// Records parental consent server-side.
   /// The server derives `consent_status` from the resulting consent record.
-  Future<ParentProfile> grantBetaConsent({required bool friendCollab}) async {
+  Future<ParentProfile> grantParentConsent({required bool friendCollab}) async {
+    final params = {
+      'p_scopes': [
+        'ai_processing',
+        if (friendCollab) 'friend_collab',
+      ],
+    };
+    try {
+      final row = await _client.rpc<Map<String, dynamic>>(
+        'grant_parent_consent',
+        params: params,
+      );
+      return ParentProfile.fromJson(row);
+    } on PostgrestException catch (e) {
+      // Fallback for databases that have not yet applied the rename migration.
+      if (e.code == 'PGRST202' || e.message.contains('grant_parent_consent')) {
+        final row = await _client.rpc<Map<String, dynamic>>(
+          'grant_beta_consent',
+          params: params,
+        );
+        return ParentProfile.fromJson(row);
+      }
+      rethrow;
+    }
+  }
+
+  /// Lets an already-verified parent enable `friend_collab` consent later.
+  Future<ParentProfile> enableFriendCollabConsent() async {
     final row = await _client.rpc<Map<String, dynamic>>(
-      'grant_beta_consent',
-      params: {
-        'p_scopes': [
-          'ai_processing',
-          if (friendCollab) 'friend_collab',
-        ],
-      },
+      'enable_friend_collab_consent',
     );
     return ParentProfile.fromJson(row);
   }
@@ -131,8 +161,9 @@ class FamilyRepository {
     required String nickname,
     required String avatarKey,
     required AgeBand ageBand,
-    required String pin,
+    String pin = '',
   }) async {
+    final trimmedPin = pin.trim();
     final row = await _client
         .from('children')
         .insert({
@@ -140,7 +171,9 @@ class FamilyRepository {
           'nickname': nickname.trim(),
           'avatar_key': avatarKey,
           'age_band': ageBand.code,
-          'pin_hash': PinHasher.hash(parentId, pin),
+          'pin_hash': trimmedPin.isEmpty
+              ? ''
+              : PinHasher.hash(parentId, trimmedPin),
         })
         .select()
         .single();

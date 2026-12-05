@@ -2,14 +2,14 @@ import 'package:flutter/material.dart';
 import 'package:flutter_animate/flutter_animate.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
-import 'package:storypals/app/theme.dart';
-import 'package:storypals/core/env.dart';
-import 'package:storypals/data/models/book_models.dart';
-import 'package:storypals/data/models/child_profile.dart';
-import 'package:storypals/features/book/library_providers.dart';
-import 'package:storypals/features/family/family_providers.dart';
-import 'package:storypals/ui/components.dart';
-import 'package:storypals/ui/voice_button.dart';
+import 'package:bookfort/app/theme.dart';
+import 'package:bookfort/core/env.dart';
+import 'package:bookfort/data/models/book_models.dart';
+import 'package:bookfort/data/models/child_profile.dart';
+import 'package:bookfort/features/book/library_providers.dart';
+import 'package:bookfort/features/family/family_providers.dart';
+import 'package:bookfort/ui/components.dart';
+import 'package:bookfort/ui/voice_button.dart';
 
 class _StorySpark {
   const _StorySpark({
@@ -233,11 +233,7 @@ class _CreateBookScreenState extends ConsumerState<CreateBookScreen> {
                           const SizedBox(width: 12),
                           VoiceButton(
                             label: 'Speak',
-                            onText: (words) {
-                              final cur = _ideaController.text.trim();
-                              _ideaController.text =
-                                  cur.isEmpty ? words : '$cur $words';
-                            },
+                            controller: _ideaController,
                           ),
                         ],
                       ),
@@ -250,10 +246,12 @@ class _CreateBookScreenState extends ConsumerState<CreateBookScreen> {
                             color: SpColors.grape,
                           ),
                           const SizedBox(width: 6),
-                          Text(
-                            'Need a Story Spark? Tap a card to try it:',
-                            style: t.titleSmall?.copyWith(
-                              color: SpColors.inkSoft,
+                          Expanded(
+                            child: Text(
+                              'Try a story idea:',
+                              style: t.titleSmall?.copyWith(
+                                color: SpColors.inkSoft,
+                              ),
                             ),
                           ),
                         ],
@@ -378,6 +376,7 @@ class _CreateBookScreenState extends ConsumerState<CreateBookScreen> {
                       LayoutBuilder(
                         builder: (context, c) {
                           final cols = (c.maxWidth / 220).floor().clamp(2, 3);
+                          final ratio = c.maxWidth < 340 ? 0.68 : 0.84;
                           return GridView.builder(
                             shrinkWrap: true,
                             physics: const NeverScrollableScrollPhysics(),
@@ -387,7 +386,7 @@ class _CreateBookScreenState extends ConsumerState<CreateBookScreen> {
                                   crossAxisCount: cols,
                                   mainAxisSpacing: 14,
                                   crossAxisSpacing: 14,
-                                  childAspectRatio: 0.84,
+                                  childAspectRatio: ratio,
                                 ),
                             itemBuilder: (_, i) {
                               final style = artStylePresets[i];
@@ -438,15 +437,17 @@ class _CreateBookScreenState extends ConsumerState<CreateBookScreen> {
                             ),
                           ),
                           const SizedBox(width: 12),
-                          Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Text(
-                                'Painting in ${activeStyle.name}',
-                                style: t.titleSmall,
-                              ),
-                              Text(activeStyle.tagline, style: t.bodySmall),
-                            ],
+                          Flexible(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  'Painting in ${activeStyle.name}',
+                                  style: t.titleSmall,
+                                ),
+                                Text(activeStyle.tagline, style: t.bodySmall),
+                              ],
+                            ),
                           ),
                         ],
                       ),
@@ -610,13 +611,15 @@ class _AuthorModeTile extends StatelessWidget {
           children: [
             Text(emoji, style: const TextStyle(fontSize: 26)),
             const SizedBox(width: 10),
-            Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Text(label, style: t.titleSmall),
-                Text(subtitle, style: t.bodySmall),
-              ],
+            Flexible(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(label, style: t.titleSmall),
+                  Text(subtitle, style: t.bodySmall),
+                ],
+              ),
             ),
             if (selected) ...[
               const SizedBox(width: 10),

@@ -1,5 +1,7 @@
 import 'package:flutter/material.dart';
-import 'package:storypals/core/parental_gate.dart';
+import 'package:flutter/services.dart';
+import 'package:bookfort/core/keyboard_utils.dart';
+import 'package:bookfort/core/parental_gate.dart';
 
 /// Prompts the user with a math challenge before allowing adult-only actions
 /// (exiting Kid Mode, managing child profiles, opening external links).
@@ -64,8 +66,10 @@ class _ParentalGateDialogState extends State<_ParentalGateDialog> {
           const SizedBox(height: 12),
           TextField(
             controller: _controller,
-            keyboardType: TextInputType.number,
-            autofocus: true,
+            keyboardType: digitKeyboardType(context),
+            textInputAction: TextInputAction.done,
+            inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+            autofocus: shouldAutofocusDigitField(context),
             decoration: InputDecoration(
               labelText: 'Answer',
               errorText: _error,

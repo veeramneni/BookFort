@@ -1,9 +1,10 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
-import 'package:storypals/app/theme.dart';
-import 'package:storypals/features/family/family_providers.dart';
-import 'package:storypals/ui/components.dart';
+import 'package:bookfort/app/theme.dart';
+import 'package:bookfort/features/auth/onboarding_providers.dart';
+import 'package:bookfort/features/family/family_providers.dart';
+import 'package:bookfort/ui/components.dart';
 
 class ConsentScreen extends ConsumerStatefulWidget {
   const ConsentScreen({super.key});
@@ -19,6 +20,7 @@ class _ConsentScreenState extends ConsumerState<ConsentScreen> {
   String? _error;
 
   Future<void> _grant() async {
+    if (_busy || !_agreeAi) return;
     setState(() {
       _busy = true;
       _error = null;
@@ -26,16 +28,12 @@ class _ConsentScreenState extends ConsumerState<ConsentScreen> {
     try {
       await ref
           .read(parentProfileProvider.notifier)
-          .grantBetaConsent(friendCollab: _agreeCollab);
+          .grantParentConsent(friendCollab: _agreeCollab);
     } on PostgrestException catch (e) {
       if (!mounted) return;
-      final email =
-          ref.read(supabaseClientProvider).auth.currentUser?.email ??
-          'this account';
       setState(() {
         _error = e.message.contains('allowlist')
-            ? '$email is not on the family beta list yet. '
-                  'Ask the StoryPals team to add it, then try again.'
+            ? 'Consent setup is still updating on the server. Please try again in a moment.'
             : e.message;
       });
     } catch (e) {
@@ -50,16 +48,38 @@ class _ConsentScreenState extends ConsumerState<ConsentScreen> {
     final theme = Theme.of(context);
     final t = theme.textTheme;
     final canProceed = _agreeAi && !_busy;
+    final draft = ref.watch(pendingChildDraftProvider);
+
+    final compact = MediaQuery.sizeOf(context).width < 430;
 
     return Scaffold(
       appBar: AppBar(
-        title: const Text('Parent Consent'),
+        title: const Text(
+          'A quick grown-up check',
+          maxLines: 1,
+          softWrap: false,
+          overflow: TextOverflow.ellipsis,
+        ),
         actions: [
-          TextButton.icon(
-            onPressed: () => ref.read(supabaseClientProvider).auth.signOut(),
-            icon: const Icon(Icons.logout_rounded, size: 18),
-            label: const Text('Sign Out'),
-          ),
+          if (compact)
+            IconButton(
+              tooltip: 'Sign Out',
+              onPressed: () {
+                ref.read(pendingChildDraftProvider.notifier).clear();
+                ref.read(supabaseClientProvider).auth.signOut();
+              },
+              icon: const Icon(Icons.logout_rounded),
+            )
+          else
+            TextButton.icon(
+              onPressed: () {
+                ref.read(pendingChildDraftProvider.notifier).clear();
+                ref.read(supabaseClientProvider).auth.signOut();
+              },
+              icon: const Icon(Icons.logout_rounded, size: 18),
+              label: const Text('Sign Out'),
+            ),
+          if (compact) const SizedBox(width: 4),
         ],
       ),
       body: Center(
@@ -70,101 +90,104 @@ class _ConsentScreenState extends ConsumerState<ConsentScreen> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                const HootPromptBanner(
-                  title: 'Welcome to the StoryPals Family Beta!',
-                  subtitle:
-                      'Before adding a child profile, please review how we protect your young author\'s privacy and creativity.',
+                HootPromptBanner(
+                  title: 'Their imagination. Your permission.',
+                  subtitle: draft != null
+                      ? 'One quick check before we open ${draft.nickname}’s bookshelf.'
+                      : 'One quick check before we meet your storyteller.',
                 ),
                 const SizedBox(height: 18),
                 SpCard(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      Text('Our Promise to Parents', style: t.headlineSmall),
-                      const SizedBox(height: 12),
-                      const _PromiseRow(
-                        icon: Icons.edit_note_rounded,
-                        color: SpColors.grape,
-                        text:
-                            'Kids remain the authors: Hoot only asks Socratic questions and paints scenes.',
-                      ),
-                      const SizedBox(height: 10),
-                      const _PromiseRow(
-                        icon: Icons.shield_outlined,
-                        color: SpColors.mint,
-                        text:
-                            'Nicknames & age bands only — never child emails, birthdates, or photos.',
-                      ),
-                      const SizedBox(height: 10),
-                      const _PromiseRow(
-                        icon: Icons.mic_none_rounded,
-                        color: SpColors.coral,
-                        text:
-                            'Voice dictation is transcribed on-device and audio is never stored.',
-                      ),
-                      const Divider(height: 28),
-                      CheckboxListTile(
-                        contentPadding: EdgeInsets.zero,
-                        value: _agreeAi,
-                        onChanged: (v) =>
-                            setState(() => _agreeAi = v ?? false),
-                        title: Text(
-                          'AI Illustration & Writing Helper (required)',
-                          style: t.titleSmall,
-                        ),
-                        subtitle: const Text(
-                          'I consent to sending scrubbed story prompts (no child names) '
-                          'to Google Vertex AI to generate illustrations and coaching questions.',
-                        ),
-                      ),
-                      const SizedBox(height: 8),
-                      CheckboxListTile(
-                        contentPadding: EdgeInsets.zero,
-                        value: _agreeCollab,
-                        onChanged: (v) =>
-                            setState(() => _agreeCollab = v ?? false),
-                        title: Text(
-                          'Parent-Approved Co-Authoring',
-                          style: t.titleSmall,
-                        ),
-                        subtitle: const Text(
-                          'I consent to sharing approved story pages with a sibling or '
-                          'friend whose parent I explicitly approve.',
-                        ),
-                      ),
-                      const SizedBox(height: 10),
-                      Text(
-                        'Family beta: your consent is recorded on the server as a '
-                        'click-through attestation for invited accounts only.',
-                        style: t.bodySmall,
-                      ),
-                      if (_error != null) ...[
+                  child: Material(
+                    type: MaterialType.transparency,
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        Text('Here’s how it works', style: t.headlineSmall),
                         const SizedBox(height: 12),
+                        const _PromiseRow(
+                          icon: Icons.edit_note_rounded,
+                          color: SpColors.grape,
+                          text: 'Your child writes the story. Hoot offers questions and helps illustrate it.',
+                        ),
+                        const SizedBox(height: 10),
+                        const _PromiseRow(
+                          icon: Icons.shield_outlined,
+                          color: SpColors.mint,
+                          text: 'Pick a nickname and an avatar. No child email or birthday needed.',
+                        ),
+                        const SizedBox(height: 10),
+                        const _PromiseRow(
+                          icon: Icons.mic_none_rounded,
+                          color: SpColors.coral,
+                          text: 'Voice dictation is transcribed on-device and audio is never stored.',
+                        ),
+                        const Divider(height: 28),
+                        CheckboxListTile(
+                          contentPadding: EdgeInsets.zero,
+                          value: _agreeAi,
+                          onChanged: _busy
+                              ? null
+                              : (v) => setState(() => _agreeAi = v ?? false),
+                          title: Text(
+                            'Allow AI illustrations & writing help',
+                            style: t.titleSmall,
+                          ),
+                          subtitle: const Text(
+                            'I consent to sending scrubbed story prompts (no child names) '
+                            'to Google Vertex AI to generate illustrations and coaching questions.',
+                          ),
+                        ),
+                        const SizedBox(height: 8),
+                        CheckboxListTile(
+                          contentPadding: EdgeInsets.zero,
+                          value: _agreeCollab,
+                          onChanged: _busy
+                              ? null
+                              : (v) =>
+                                    setState(() => _agreeCollab = v ?? false),
+                          title: Text(
+                            'Allow co-authoring (optional)',
+                            style: t.titleSmall,
+                          ),
+                          subtitle: const Text(
+                            'I consent to sharing approved story pages with a sibling or '
+                            'friend whose parent I explicitly approve.',
+                          ),
+                        ),
+                        const SizedBox(height: 10),
                         Text(
-                          _error!,
-                          style: TextStyle(color: theme.colorScheme.error),
+                          'Your permission is saved securely on your grown-up account, and you can manage or revoke it anytime in Settings.',
+                          style: t.bodySmall,
+                        ),
+                        if (_error != null) ...[
+                          const SizedBox(height: 12),
+                          Text(
+                            _error!,
+                            style: TextStyle(color: theme.colorScheme.error),
+                          ),
+                        ],
+                        const SizedBox(height: 20),
+                        FilledButton.icon(
+                          style: FilledButton.styleFrom(
+                            backgroundColor: SpColors.grape,
+                            foregroundColor: Colors.white,
+                          ),
+                          onPressed: canProceed ? _grant : null,
+                          icon: _busy
+                              ? const SizedBox(
+                                  height: 18,
+                                  width: 18,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2,
+                                    color: Colors.white,
+                                  ),
+                                )
+                              : const Icon(Icons.verified_user_rounded),
+                          label: const Text('Agree & continue'),
                         ),
                       ],
-                      const SizedBox(height: 20),
-                      FilledButton.icon(
-                        style: FilledButton.styleFrom(
-                          backgroundColor: SpColors.grape,
-                          foregroundColor: Colors.white,
-                        ),
-                        onPressed: canProceed ? _grant : null,
-                        icon: _busy
-                            ? const SizedBox(
-                                height: 18,
-                                width: 18,
-                                child: CircularProgressIndicator(
-                                  strokeWidth: 2,
-                                  color: Colors.white,
-                                ),
-                              )
-                            : const Icon(Icons.verified_user_rounded),
-                        label: const Text('I Consent · Open Parent Studio'),
-                      ),
-                    ],
+                    ),
                   ),
                 ),
               ],
@@ -204,10 +227,7 @@ class _PromiseRow extends StatelessWidget {
         ),
         const SizedBox(width: 12),
         Expanded(
-          child: Text(
-            text,
-            style: Theme.of(context).textTheme.bodyMedium,
-          ),
+          child: Text(text, style: Theme.of(context).textTheme.bodyMedium),
         ),
       ],
     );

@@ -1,13 +1,13 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:storypals/app/age_band_config.dart';
-import 'package:storypals/app/theme.dart';
-import 'package:storypals/data/models/book_models.dart';
-import 'package:storypals/data/models/child_profile.dart';
-import 'package:storypals/features/book/library_providers.dart';
-import 'package:storypals/services/ai_service.dart';
-import 'package:storypals/ui/voice_button.dart';
+import 'package:bookfort/app/theme.dart';
+import 'package:bookfort/data/models/book_models.dart';
+import 'package:bookfort/data/models/child_profile.dart';
+import 'package:bookfort/features/book/library_providers.dart';
+import 'package:bookfort/services/ai_service.dart';
+import 'package:bookfort/services/pdf_service.dart';
+import 'package:bookfort/ui/voice_button.dart';
 
 // ---------------------------------------------------------------- images
 
@@ -225,6 +225,95 @@ class SpCard extends StatelessWidget {
   }
 }
 
+/// BookFort brand mark (rounded-square app icon) for Sign-In, Settings, and
+/// welcome surfaces — distinct from Hoot the Owl, who appears when coaching.
+class BookFortLogo extends StatelessWidget {
+  const BookFortLogo({super.key, this.size = 64, this.borderWidth});
+
+  final double size;
+  final double? borderWidth;
+
+  @override
+  Widget build(BuildContext context) {
+    final radius = size * 0.24;
+    final stroke = borderWidth ?? (size >= 60 ? 3.0 : 2.0);
+    return Container(
+      width: size,
+      height: size,
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(radius),
+        border: Border.all(color: Colors.white, width: stroke),
+        boxShadow: SpShadows.soft,
+      ),
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular((radius - stroke).clamp(0, radius)),
+        child: Image.asset(
+          'assets/icon/bookfort_mark.png',
+          width: size,
+          height: size,
+          fit: BoxFit.cover,
+          filterQuality: FilterQuality.medium,
+          semanticLabel: 'BookFort',
+        ),
+      ),
+    );
+  }
+}
+
+/// Warm, branded loading screen matching the native launch screen background
+/// (`#FAF8EC`) so startup hands off seamlessly into Sign-In or Bookshelf.
+class AppLoadingScreen extends StatelessWidget {
+  const AppLoadingScreen({super.key});
+
+  static const backgroundColor = Color(0xFFFAF8EC);
+
+  @override
+  Widget build(BuildContext context) {
+    final t = Theme.of(context).textTheme;
+    return Scaffold(
+      backgroundColor: backgroundColor,
+      body: SafeArea(
+        child: Center(
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 28, vertical: 24),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 280),
+                  child: Image.asset(
+                    'assets/icon/launch_illustration.png',
+                    fit: BoxFit.contain,
+                    filterQuality: FilterQuality.medium,
+                    semanticLabel: 'Kids building a fort out of books',
+                  ),
+                ),
+                const SizedBox(height: 16),
+                Text(
+                  'BookFort',
+                  style: t.displaySmall?.copyWith(color: SpColors.ink),
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  'Build Stories Together',
+                  textAlign: TextAlign.center,
+                  style: t.titleMedium?.copyWith(color: SpColors.inkSoft),
+                ),
+                const SizedBox(height: 24),
+                const SizedBox(
+                  width: 24,
+                  height: 24,
+                  child: CircularProgressIndicator(strokeWidth: 2.5),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 /// Friendly Hoot the Owl banner that guides young authors through each step.
 class HootPromptBanner extends StatelessWidget {
   const HootPromptBanner({
@@ -267,45 +356,59 @@ class HootPromptBanner extends StatelessWidget {
           ),
         ],
       ),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.center,
-        children: [
-          Container(
-            width: 48,
-            height: 48,
-            alignment: Alignment.center,
-            decoration: BoxDecoration(
-              color: SpColors.sunshine,
-              shape: BoxShape.circle,
-              border: Border.all(color: Colors.white, width: 2.5),
-              boxShadow: SpShadows.soft,
-            ),
-            child: const Text('🦉', style: TextStyle(fontSize: 25)),
-          ),
-          const SizedBox(width: 12),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  title,
-                  style: t.titleMedium?.copyWith(color: SpColors.ink),
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          final stackTrailing = trailing != null && constraints.maxWidth < 480;
+          final headerRow = Row(
+            crossAxisAlignment: CrossAxisAlignment.center,
+            children: [
+              Container(
+                width: 48,
+                height: 48,
+                alignment: Alignment.center,
+                decoration: BoxDecoration(
+                  color: SpColors.sunshine,
+                  shape: BoxShape.circle,
+                  border: Border.all(color: Colors.white, width: 2.5),
+                  boxShadow: SpShadows.soft,
                 ),
-                const SizedBox(height: 2),
-                Text(
-                  subtitle,
-                  style: t.bodySmall?.copyWith(
-                    color: SpColors.ink.withValues(alpha: 0.78),
-                  ),
+                child: const Text('🦉', style: TextStyle(fontSize: 25)),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      title,
+                      style: t.titleMedium?.copyWith(color: SpColors.ink),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      subtitle,
+                      style: t.bodySmall?.copyWith(
+                        color: SpColors.ink.withValues(alpha: 0.78),
+                      ),
+                    ),
+                  ],
                 ),
+              ),
+              if (trailing != null && !stackTrailing) ...[
+                const SizedBox(width: 10),
+                trailing!,
               ],
-            ),
-          ),
-          if (trailing != null) ...[
-            const SizedBox(width: 10),
-            trailing!,
-          ],
-        ],
+            ],
+          );
+          if (!stackTrailing) return headerRow;
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              headerRow,
+              const SizedBox(height: 12),
+              trailing!,
+            ],
+          );
+        },
       ),
     );
   }
@@ -319,15 +422,15 @@ class StudioStepRail extends StatelessWidget {
   final int activeStep;
 
   static const _steps = [
-    (1, Icons.auto_awesome_rounded, '1. Idea & Style'),
-    (2, Icons.face_retouching_natural_rounded, '2. Characters'),
-    (3, Icons.brush_rounded, '3. Story Pages'),
+    (1, Icons.auto_awesome_rounded, '1. Idea & Style', '1. Idea'),
+    (2, Icons.face_retouching_natural_rounded, '2. Characters', '2. Cast'),
+    (3, Icons.brush_rounded, '3. Story Pages', '3. Pages'),
   ];
 
   @override
   Widget build(BuildContext context) {
     final t = Theme.of(context).textTheme;
-    final compact = MediaQuery.sizeOf(context).width < 430;
+    final compact = MediaQuery.sizeOf(context).width < 460;
     return Container(
       padding: const EdgeInsets.all(6),
       decoration: BoxDecoration(
@@ -337,7 +440,7 @@ class StudioStepRail extends StatelessWidget {
       ),
       child: Row(
         children: [
-          for (final (num, icon, label) in _steps)
+          for (final (num, icon, fullLabel, shortLabel) in _steps)
             Expanded(
               child: AnimatedContainer(
                 duration: const Duration(milliseconds: 220),
@@ -370,7 +473,7 @@ class StudioStepRail extends StatelessWidget {
                     SizedBox(width: compact ? 4 : 5),
                     Flexible(
                       child: Text(
-                        label,
+                        compact ? shortLabel : fullLabel,
                         maxLines: 1,
                         softWrap: false,
                         overflow: TextOverflow.ellipsis,
@@ -450,23 +553,38 @@ class SectionTitle extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final t = Theme.of(context).textTheme;
-    return Row(
-      crossAxisAlignment: CrossAxisAlignment.end,
+    final textColumn = Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Expanded(
-          child: Column(
+        Text(title, style: t.headlineSmall),
+        if (subtitle != null) ...[
+          const SizedBox(height: 2),
+          Text(subtitle!, style: t.bodySmall),
+        ],
+      ],
+    );
+    if (trailing == null) return textColumn;
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        if (constraints.maxWidth < 460) {
+          return Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Text(title, style: t.headlineSmall),
-              if (subtitle != null) ...[
-                const SizedBox(height: 2),
-                Text(subtitle!, style: t.bodySmall),
-              ],
+              textColumn,
+              const SizedBox(height: 10),
+              trailing!,
             ],
-          ),
-        ),
-        ?trailing,
-      ],
+          );
+        }
+        return Row(
+          crossAxisAlignment: CrossAxisAlignment.end,
+          children: [
+            Expanded(child: textColumn),
+            const SizedBox(width: 12),
+            trailing!,
+          ],
+        );
+      },
     );
   }
 }
@@ -477,6 +595,7 @@ class KidAvatar extends StatelessWidget {
   const KidAvatar({
     super.key,
     required this.avatarKey,
+    this.label,
     this.size = 48,
     this.color = SpColors.grape,
     this.ring = false,
@@ -488,15 +607,23 @@ class KidAvatar extends StatelessWidget {
     this.size = 48,
     this.color = SpColors.grape,
     this.ring = false,
-  }) : avatarKey = child.avatarKey;
+  }) : avatarKey = child.avatarKey,
+       label = child.nickname;
 
   final String avatarKey;
+  final String? label;
   final double size;
   final Color color;
   final bool ring;
 
   @override
   Widget build(BuildContext context) {
+    final emoji = avatarEmojiForKey(avatarKey);
+    final trimmedLabel = (label ?? '').trim();
+    final initial = trimmedLabel.isEmpty
+        ? null
+        : trimmedLabel.characters.first.toUpperCase();
+
     return Container(
       width: size,
       height: size,
@@ -506,10 +633,20 @@ class KidAvatar extends StatelessWidget {
         color: color.withValues(alpha: 0.16),
         border: ring ? Border.all(color: color, width: 3) : null,
       ),
-      child: Text(
-        avatarForKey(avatarKey).emoji,
-        style: TextStyle(fontSize: size * 0.52),
-      ),
+      child: emoji != null
+          ? Text(emoji, style: TextStyle(fontSize: size * 0.52))
+          : initial != null
+          ? Text(
+              initial,
+              style: TextStyle(
+                fontFamily: SpTheme.display,
+                fontWeight: FontWeight.w700,
+                fontSize: size * 0.48,
+                color: color,
+                height: 1,
+              ),
+            )
+          : Text('✨', style: TextStyle(fontSize: size * 0.48)),
     );
   }
 }
@@ -585,6 +722,7 @@ class AuthorStack extends StatelessWidget {
                 padding: const EdgeInsets.all(2),
                 child: KidAvatar(
                   avatarKey: authors[i].avatarKey,
+                  label: authors[i].nickname,
                   size: size - 4,
                   color: SpColors.forIndex(i),
                 ),
@@ -596,60 +734,6 @@ class AuthorStack extends StatelessWidget {
   }
 }
 
-// ---------------------------------------------------------------- word goal
-
-class WordGoalMeter extends StatelessWidget {
-  const WordGoalMeter({super.key, required this.words, required this.config});
-  final int words;
-  final AgeBandConfig config;
-
-  @override
-  Widget build(BuildContext context) {
-    final min = config.minWordsPerPage;
-    final max = config.maxWordsPerPage;
-    final progress = (words / min).clamp(0.0, 1.0);
-    final (String msg, Color color) = switch (words) {
-      0 => ('Start with one sentence', SpColors.inkSoft),
-      _ when words < min ~/ 2 => ('Great start, keep going!', SpColors.sky),
-      _ when words < min => ('Almost there!', SpColors.sky),
-      _ when words <= max => ('Perfect page length!', SpColors.mint),
-      _ => ('Lots of words! Maybe start a new page?', SpColors.coral),
-    };
-
-    return Row(
-      children: [
-        Expanded(
-          child: ClipRRect(
-            borderRadius: BorderRadius.circular(999),
-            child: TweenAnimationBuilder<double>(
-              tween: Tween(begin: 0, end: progress),
-              duration: const Duration(milliseconds: 350),
-              builder: (_, v, _) => LinearProgressIndicator(
-                value: v,
-                minHeight: 8,
-                color: color,
-                backgroundColor: SpColors.line,
-              ),
-            ),
-          ),
-        ),
-        const SizedBox(width: 12),
-            Expanded(
-              child: Text(
-                '$words words · $msg',
-                textAlign: TextAlign.end,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: Theme.of(
-                  context,
-                ).textTheme.labelMedium?.copyWith(color: color),
-              ),
-            ),
-      ],
-    );
-  }
-}
-
 // ---------------------------------------------------------------- helpers
 
 void showSpToast(BuildContext context, String message, {IconData? icon}) {
@@ -657,13 +741,17 @@ void showSpToast(BuildContext context, String message, {IconData? icon}) {
     ..hideCurrentSnackBar()
     ..showSnackBar(
       SnackBar(
+        duration: message.length > 65
+            ? const Duration(seconds: 7)
+            : const Duration(seconds: 4),
         content: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             if (icon != null) ...[
               Icon(icon, color: SpColors.sunshine),
               const SizedBox(width: 10),
             ],
-            Expanded(child: Text(message)),
+            Expanded(child: Text(message, softWrap: true)),
           ],
         ),
       ),
@@ -672,6 +760,95 @@ void showSpToast(BuildContext context, String message, {IconData? icon}) {
 
 /// Width breakpoint helper for tablet/desktop layouts.
 bool isWide(BuildContext context) => MediaQuery.sizeOf(context).width >= 840;
+
+/// Exports an 8×8" PDF after safety verification. If one or more illustrations
+/// fail to download (even after refreshing signed URLs), shows a clear dialog
+/// naming the missing page(s) with **Retry** or **Export Text-Only** choices.
+Future<void> exportBookPdfWithRecovery(
+  BuildContext context,
+  WidgetRef ref,
+  Book book,
+) async {
+  final notifier = ref.read(libraryProvider.notifier);
+  final safetyErr = await notifier.verifyBookForSharing(book.id);
+  if (safetyErr != null) {
+    if (context.mounted) {
+      showSpToast(context, safetyErr, icon: Icons.info_outline_rounded);
+    }
+    return;
+  }
+
+  final aiService = ref.read(aiServiceProvider);
+  var allowMissingArtwork = false;
+  while (true) {
+    final refreshed = await notifier.refreshBookArtwork(book.id) ?? book;
+    try {
+      final bytes = await PdfService.buildBookPdf(
+        refreshed,
+        aiService: aiService,
+        allowMissingArtwork: allowMissingArtwork,
+      );
+      final err = await PdfService.shareOrPrintBytes(
+        title: refreshed.title,
+        bytes: bytes,
+      );
+      if (err != null && context.mounted) {
+        showSpToast(context, err, icon: Icons.info_outline_rounded);
+      }
+      return;
+    } on PdfArtworkLoadException catch (e) {
+      if (!context.mounted) return;
+      final choice = await showDialog<String>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('Some Artwork Couldn\'t Load'),
+          content: Text(
+            '${e.userMessage}\n\nYou can retry downloading the illustrations, or export a text-only PDF without the missing picture(s).',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop('cancel'),
+              child: const Text('Cancel'),
+            ),
+            OutlinedButton(
+              onPressed: () => Navigator.of(ctx).pop('text_only'),
+              child: const Text('Export Text-Only'),
+            ),
+            FilledButton(
+              style: FilledButton.styleFrom(
+                backgroundColor: SpColors.grape,
+                foregroundColor: Colors.white,
+              ),
+              onPressed: () => Navigator.of(ctx).pop('retry'),
+              child: const Text('Retry'),
+            ),
+          ],
+        ),
+      );
+      if (choice == 'retry') {
+        continue;
+      } else if (choice == 'text_only') {
+        allowMissingArtwork = true;
+        continue;
+      }
+      return;
+    } on PdfFontLoadException catch (e) {
+      if (context.mounted) {
+        showSpToast(context, e.userMessage, icon: Icons.info_outline_rounded);
+      }
+      return;
+    } catch (_) {
+      if (context.mounted) {
+        showSpToast(
+          context,
+          'Could not build the PDF right now. Please try again.',
+          icon: Icons.info_outline_rounded,
+        );
+      }
+      return;
+    }
+  }
+}
 
 /// Modal dialog that lets an author edit a book's title and story idea at any time.
 Future<void> showEditBookMetaDialog(
@@ -769,10 +946,7 @@ class _EditBookMetaDialogState extends State<_EditBookMetaDialog> {
                   VoiceButton(
                     size: 46,
                     label: 'Speak',
-                    onText: (words) {
-                      final cur = _ideaController.text.trim();
-                      _ideaController.text = cur.isEmpty ? words : '$cur $words';
-                    },
+                    controller: _ideaController,
                   ),
                 ],
               ),

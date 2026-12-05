@@ -1,5 +1,5 @@
 import 'package:flutter/material.dart';
-import 'package:storypals/app/age_band_config.dart';
+import 'package:bookfort/app/age_band_config.dart';
 
 // ---------------------------------------------------------------- art styles
 
@@ -157,6 +157,7 @@ class BookCharacter {
       moderationInput.trim().isNotEmpty;
 
   BookCharacter copyWith({
+    String? createdByChildId,
     String? visualDescription,
     String? imageRef,
     String? imagePath,
@@ -176,7 +177,7 @@ class BookCharacter {
       name: name,
       species: species,
       kidDescription: kidDescription,
-      createdByChildId: createdByChildId,
+      createdByChildId: createdByChildId ?? this.createdByChildId,
       extraDetails: extraDetails ?? this.extraDetails,
       visualDescription: visualDescription ?? this.visualDescription,
       imageRef: imageRef ?? this.imageRef,
@@ -227,6 +228,7 @@ class StoryPage {
   const StoryPage({
     required this.id,
     required this.authorChildId,
+    this.pageNumber,
     this.text = '',
     this.characterIds = const [],
     this.imageRef,
@@ -243,6 +245,9 @@ class StoryPage {
 
   /// The child who wrote this page. AI never writes [text].
   final String authorChildId;
+
+  /// Durable page number (persisted in Supabase `pages.page_number`).
+  final int? pageNumber;
   final String text;
   final List<String> characterIds;
 
@@ -282,6 +287,8 @@ class StoryPage {
       moderatedText != null && moderatedText == text && hasText;
 
   StoryPage copyWith({
+    String? authorChildId,
+    int? pageNumber,
     String? text,
     List<String>? characterIds,
     String? imageRef,
@@ -298,7 +305,8 @@ class StoryPage {
     final resetModeration = clearModeration || textChanged;
     return StoryPage(
       id: id,
-      authorChildId: authorChildId,
+      authorChildId: authorChildId ?? this.authorChildId,
+      pageNumber: pageNumber ?? this.pageNumber,
       text: text ?? this.text,
       characterIds: characterIds ?? this.characterIds,
       imageRef: imageRef ?? this.imageRef,
@@ -317,6 +325,7 @@ class StoryPage {
   Map<String, dynamic> toJson() => {
     'id': id,
     'author': authorChildId,
+    if (pageNumber != null) 'page_number': pageNumber,
     'text': text,
     'character_ids': characterIds,
     'image_ref': imageRef,
@@ -331,6 +340,7 @@ class StoryPage {
   factory StoryPage.fromJson(Map<String, dynamic> j) => StoryPage(
     id: j['id'] as String,
     authorChildId: j['author'] as String? ?? '',
+    pageNumber: j['page_number'] as int?,
     text: j['text'] as String? ?? '',
     characterIds: (j['character_ids'] as List?)?.cast<String>() ?? const [],
     imageRef: j['image_ref'] as String?,
@@ -350,22 +360,26 @@ class BookAuthor {
     required this.childId,
     required this.nickname,
     required this.avatarKey,
+    this.isOwner = false,
   });
 
   final String childId;
   final String nickname;
   final String avatarKey;
+  final bool isOwner;
 
   Map<String, dynamic> toJson() => {
     'child_id': childId,
     'nickname': nickname,
     'avatar': avatarKey,
+    if (isOwner) 'is_owner': true,
   };
 
   factory BookAuthor.fromJson(Map<String, dynamic> j) => BookAuthor(
     childId: j['child_id'] as String,
     nickname: j['nickname'] as String,
     avatarKey: j['avatar'] as String? ?? 'dragon',
+    isOwner: j['is_owner'] == true,
   );
 }
 
@@ -385,6 +399,7 @@ class Book {
     this.currentTurnChildId,
     this.characters = const [],
     this.pages = const [],
+    this.activity = const [],
     this.status = BookStatus.draft,
     this.isSample = false,
   });
@@ -399,6 +414,7 @@ class Book {
   final String? currentTurnChildId;
   final List<BookCharacter> characters;
   final List<StoryPage> pages;
+  final List<BookActivityEvent> activity;
   final BookStatus status;
   final DateTime createdAt;
   final DateTime updatedAt;
@@ -407,6 +423,22 @@ class Book {
   ArtStylePreset get artStyle => artStyleById(artStyleId);
   bool get isPublished => status == BookStatus.published;
   bool get isCollaborative => authors.length > 1;
+
+  /// The primary owner of this book (falls back to the first listed author for
+  /// legacy local snapshots saved before `isOwner` was persisted).
+  BookAuthor? get ownerAuthor {
+    for (final a in authors) {
+      if (a.isOwner) return a;
+    }
+    return authors.isEmpty ? null : authors.first;
+  }
+
+  /// Invited co-authors (everyone other than [ownerAuthor]).
+  List<BookAuthor> get coauthors {
+    final ownerId = ownerAuthor?.childId;
+    if (ownerId == null) return const [];
+    return authors.where((a) => a.childId != ownerId).toList();
+  }
 
   List<StoryPage> get mainPages =>
       pages.where((p) => !p.isAlternateEnding).toList();
@@ -488,6 +520,7 @@ class Book {
     String? currentTurnChildId,
     List<BookCharacter>? characters,
     List<StoryPage>? pages,
+    List<BookActivityEvent>? activity,
     BookStatus? status,
   }) => Book(
     id: id,
@@ -500,6 +533,7 @@ class Book {
     currentTurnChildId: currentTurnChildId ?? this.currentTurnChildId,
     characters: characters ?? this.characters,
     pages: pages ?? this.pages,
+    activity: activity ?? this.activity,
     status: status ?? this.status,
     createdAt: createdAt,
     updatedAt: DateTime.now(),
@@ -517,6 +551,7 @@ class Book {
     'current_turn': currentTurnChildId,
     'characters': characters.map((c) => c.toJson()).toList(),
     'pages': pages.map((p) => p.toJson()).toList(),
+    'activity': activity.map((e) => e.toJson()).toList(),
     'status': status.name,
     'created_at': createdAt.toIso8601String(),
     'updated_at': updatedAt.toIso8601String(),
@@ -540,6 +575,9 @@ class Book {
     pages: ((j['pages'] as List?) ?? const [])
         .map((p) => StoryPage.fromJson(p as Map<String, dynamic>))
         .toList(),
+    activity: ((j['activity'] as List?) ?? const [])
+        .map((e) => BookActivityEvent.fromJson(e as Map<String, dynamic>))
+        .toList(),
     status: _enumByName(BookStatus.values, j['status'], BookStatus.draft),
     createdAt: DateTime.tryParse(j['created_at'] as String? ?? '') ??
         DateTime.now(),
@@ -553,4 +591,158 @@ class HelperSuggestion {
   const HelperSuggestion({required this.questions, required this.wordIdeas});
   final List<String> questions;
   final List<String> wordIdeas;
+}
+
+/// One opt-in spelling/grammar suggestion from Hoot. Never auto-applied;
+/// the child chooses "Use this" or "Keep mine" one card at a time.
+class TextFixSuggestion {
+  const TextFixSuggestion({
+    required this.original,
+    required this.replacement,
+    required this.reason,
+    this.start,
+    this.end,
+  });
+
+  final String original;
+  final String replacement;
+  final String reason;
+
+  /// Exact character span `[start, end)` in the page text when checked.
+  final int? start;
+  final int? end;
+
+  TextFixSuggestion shifted(int delta) => TextFixSuggestion(
+    original: original,
+    replacement: replacement,
+    reason: reason,
+    start: start == null ? null : start! + delta,
+    end: end == null ? null : end! + delta,
+  );
+
+  /// Safely applies this fix to [currentText], checking the exact recorded span
+  /// first (or falling back to a whole-word boundary match if no offsets were
+  /// provided). Never replaces a substring inside a larger unrelated word
+  /// (e.g. `cant` inside `cantaloupe`). Returns `(updatedText, replacedStart,
+  /// delta)` or `null` if the target span no longer matches.
+  (String, int, int)? applyTo(String currentText) {
+    if (start != null &&
+        end != null &&
+        start! >= 0 &&
+        end! <= currentText.length &&
+        currentText.substring(start!, end!) == original) {
+      final updated = currentText.replaceRange(start!, end!, replacement);
+      return (updated, start!, replacement.length - original.length);
+    }
+
+    final match = findWholeWordSpan(currentText, original);
+    if (match == null) return null;
+    final updated = currentText.replaceRange(match.$1, match.$2, replacement);
+    return (updated, match.$1, replacement.length - original.length);
+  }
+
+  /// Finds the first occurrence of [phrase] in [text] that respects word
+  /// boundaries on any alphanumeric edge (so `"cant"` matches `"cant"` in
+  /// `"The cantaloupe cant swim."` at index 15, NOT inside `"cantaloupe"`).
+  static (int, int)? findWholeWordSpan(String text, String phrase) {
+    if (phrase.isEmpty) return null;
+    final startsWord = RegExp(r'^[A-Za-z0-9]').hasMatch(phrase);
+    final endsWord = RegExp(r'[A-Za-z0-9]$').hasMatch(phrase);
+    final pattern =
+        '${startsWord ? r"(?<![A-Za-z0-9'])" : ''}'
+        '${RegExp.escape(phrase)}'
+        '${endsWord ? r"(?![A-Za-z0-9'])" : ''}';
+    final m = RegExp(pattern).firstMatch(text);
+    if (m == null) return null;
+    return (m.start, m.end);
+  }
+}
+
+class PolishResult {
+  const PolishResult({required this.fixes, this.error});
+  final List<TextFixSuggestion> fixes;
+  final String? error;
+}
+
+// ---------------------------------------------------------------- activity
+
+enum BookEventType {
+  bookCreated('book_created', 'Started book'),
+  bookUpdated('book_updated', 'Updated book'),
+  characterAdded('character_added', 'Invented character'),
+  characterUpdated('character_updated', 'Updated character'),
+  pageAdded('page_added', 'Added page'),
+  pagePainted('page_painted', 'Painted page'),
+  pageRestored('page_restored', 'Restored page'),
+  turnPassed('turn_passed', 'Passed turn'),
+  bookPublished('book_published', 'Published book'),
+  coauthorJoined('coauthor_joined', 'Friend joined'),
+  coauthorRemoved('coauthor_removed', 'Co-author removed');
+
+  const BookEventType(this.dbValue, this.label);
+  final String dbValue;
+  final String label;
+
+  static BookEventType fromDb(String? value) => BookEventType.values.firstWhere(
+    (e) => e.dbValue == value || e.name == value,
+    orElse: () => BookEventType.bookUpdated,
+  );
+}
+
+class BookActivityEvent {
+  const BookActivityEvent({
+    required this.id,
+    required this.bookId,
+    required this.eventType,
+    required this.summary,
+    required this.createdAt,
+    this.actorChildId,
+    this.snapshot,
+  });
+
+  final String id;
+  final String bookId;
+  final String? actorChildId;
+  final BookEventType eventType;
+  final String summary;
+  final Map<String, dynamic>? snapshot;
+  final DateTime createdAt;
+
+  String? get snapshotPageId => snapshot?['page_id'] as String?;
+  String? get snapshotText => snapshot?['text'] as String?;
+  String? get snapshotImagePath => snapshot?['image_path'] as String?;
+  String? get snapshotImageRef => snapshot?['image_ref'] as String?;
+  String? get snapshotScene => snapshot?['scene'] as String?;
+
+  bool get canRestorePage =>
+      snapshotPageId != null &&
+      snapshotText != null &&
+      snapshotText!.trim().isNotEmpty;
+
+  Map<String, dynamic> toJson() => {
+    'id': id,
+    'book_id': bookId,
+    'actor_child_id': actorChildId,
+    'event_type': eventType.dbValue,
+    'summary': summary,
+    if (snapshot != null) 'snapshot': snapshot,
+    'created_at': createdAt.toUtc().toIso8601String(),
+  };
+
+  factory BookActivityEvent.fromJson(Map<String, dynamic> j) =>
+      BookActivityEvent(
+        id: j['id'] as String,
+        bookId: j['book_id'] as String? ?? '',
+        actorChildId: j['actor_child_id'] as String?,
+        eventType: BookEventType.fromDb(j['event_type'] as String?),
+        summary: j['summary'] as String? ?? '',
+        snapshot: j['snapshot'] is Map<String, dynamic>
+            ? j['snapshot'] as Map<String, dynamic>
+            : (j['snapshot'] is Map
+                  ? Map<String, dynamic>.from(j['snapshot'] as Map)
+                  : null),
+        createdAt:
+            DateTime.tryParse(j['created_at'] as String? ?? '') ??
+            DateTime.now(),
+      );
 }

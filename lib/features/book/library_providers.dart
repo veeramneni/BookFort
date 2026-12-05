@@ -3,15 +3,15 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:uuid/uuid.dart';
-import 'package:storypals/app/age_band_config.dart';
-import 'package:storypals/core/env.dart';
-import 'package:storypals/core/local_store.dart';
-import 'package:storypals/data/repositories/book_repository.dart';
-import 'package:storypals/data/models/book_models.dart';
-import 'package:storypals/data/models/child_profile.dart';
-import 'package:storypals/data/sample_library.dart';
-import 'package:storypals/features/family/family_providers.dart';
-import 'package:storypals/services/ai_service.dart';
+import 'package:bookfort/app/age_band_config.dart';
+import 'package:bookfort/core/env.dart';
+import 'package:bookfort/core/local_store.dart';
+import 'package:bookfort/data/repositories/book_repository.dart';
+import 'package:bookfort/data/models/book_models.dart';
+import 'package:bookfort/data/models/child_profile.dart';
+import 'package:bookfort/data/sample_library.dart';
+import 'package:bookfort/features/family/family_providers.dart';
+import 'package:bookfort/services/ai_service.dart';
 
 String _id(String prefix) => '$prefix-${DateTime.now().microsecondsSinceEpoch}';
 
@@ -36,7 +36,7 @@ const _saveFailMsg =
 String _friendlyAiError(Object e, String fallback) {
   final m = e.toString().toLowerCase();
   if (m.contains('quota')) {
-    return 'All paintings for this month are used up. Ask a grown-up!';
+    return 'All illustrations for this month are used up! Ask a grown-up to check Parent Studio → Settings for BookFort Plus.';
   }
   if (m.contains('consent')) {
     return 'A grown-up needs to finish consent in Parent Studio first.';
@@ -47,18 +47,114 @@ String _friendlyAiError(Object e, String fallback) {
   return fallback;
 }
 
+final bookRepositoryProvider = Provider<BookRepository>(
+  (ref) => BookRepository(ref.watch(supabaseClientProvider)),
+);
+
+final isRemoteModeProvider = Provider<bool>((_) => AppEnv.remote);
+
+class _PendingPageDraft {
+  const _PendingPageDraft({
+    required this.bookId,
+    required this.pageId,
+    required this.authorChildId,
+    required this.text,
+    this.pageNumber,
+    this.isAlternateEnding = false,
+    this.characterIds = const [],
+  });
+
+  final String bookId;
+  final String pageId;
+  final String authorChildId;
+  final String text;
+  final int? pageNumber;
+  final bool isAlternateEnding;
+  final List<String> characterIds;
+
+  factory _PendingPageDraft.fromPage(String bookId, StoryPage page) =>
+      _PendingPageDraft(
+        bookId: bookId,
+        pageId: page.id,
+        authorChildId: page.authorChildId,
+        text: page.text,
+        pageNumber: page.pageNumber,
+        isAlternateEnding: page.isAlternateEnding,
+        characterIds: page.characterIds,
+      );
+
+  StoryPage toStoryPage() => StoryPage(
+    id: pageId,
+    authorChildId: authorChildId,
+    pageNumber: pageNumber,
+    text: text,
+    characterIds: characterIds,
+    isAlternateEnding: isAlternateEnding,
+  );
+
+  Map<String, dynamic> toJson() => {
+    'book_id': bookId,
+    'page_id': pageId,
+    'author_child_id': authorChildId,
+    'text': text,
+    if (pageNumber != null) 'page_number': pageNumber,
+    'is_alternate_ending': isAlternateEnding,
+    'character_ids': characterIds,
+  };
+
+  static _PendingPageDraft? fromJson(Map<String, dynamic> j) {
+    final bookId = j['book_id'] as String?;
+    final pageId = j['page_id'] as String?;
+    if (bookId == null || bookId.isEmpty || pageId == null || pageId.isEmpty) {
+      return null;
+    }
+    return _PendingPageDraft(
+      bookId: bookId,
+      pageId: pageId,
+      authorChildId: j['author_child_id'] as String? ?? '',
+      text: j['text'] as String? ?? '',
+      pageNumber: (j['page_number'] as num?)?.toInt(),
+      isAlternateEnding: j['is_alternate_ending'] == true,
+      characterIds: (j['character_ids'] as List?)?.cast<String>() ?? const [],
+    );
+  }
+}
+
 class LibraryNotifier extends Notifier<List<Book>> {
   LocalStore get _store => ref.read(localStoreProvider);
   AiService get _ai => ref.read(aiServiceProvider);
 
-  BookRepository get _repo =>
-      BookRepository(ref.read(supabaseClientProvider));
-  bool get _remote => AppEnv.remote;
+  BookRepository get _repo => ref.read(bookRepositoryProvider);
+  bool get _remote => ref.read(isRemoteModeProvider);
 
   final Map<String, Timer> _debounce = {};
+  /// Unacknowledged local page edits (`pageId -> bookId`). Preserved across
+  /// refreshes, persisted to [LocalStore], and resent on Retry so a child's
+  /// work is never overwritten or lost across restarts.
+  final Map<String, String> _dirtyPages = {};
+  /// Durable copy of unacknowledged cloud page edits mirrored to [LocalStore].
+  final Map<String, _PendingPageDraft> _pendingDrafts = {};
+  /// Monotonic counter incremented on every local page edit. Tracks the latest
+  /// local revision epoch per page (`pageId -> (bookId, epoch)`) so even if a
+  /// newer save finishes *and* clears `_dirtyPages` while a slow `refresh()` is
+  /// still loading artwork, the stale fetch response cannot overwrite it.
+  int _mutationEpoch = 0;
+  final Map<String, (String bookId, int epoch)> _pageEpochs = {};
+  final Map<String, Future<String?>> _inFlightPublish = {};
   Future<void> _tail = Future.value();
 
   String _nid(String prefix) => _remote ? _uuid.v4() : _id(prefix);
+
+  /// Next durable page number that never collides with any existing page.
+  int _nextPageNumber(Book book, {bool ending = false}) {
+    final pool = ending ? book.endings : book.mainPages;
+    var maxNum = 0;
+    for (var i = 0; i < pool.length; i++) {
+      final n = pool[i].pageNumber ?? (i + 1);
+      if (n > maxNum) maxNum = n;
+    }
+    return maxNum + 1;
+  }
 
   /// True when [bookId] is a real cloud book that should be mirrored.
   bool _syncable(String bookId) {
@@ -76,7 +172,7 @@ class LibraryNotifier extends Notifier<List<Book>> {
         if (ref.mounted) ref.read(syncErrorProvider.notifier).set(null);
         done.complete(true);
       } catch (e) {
-        debugPrint('StoryPals sync error: $e');
+        debugPrint('BookFort sync error: $e');
         if (ref.mounted) {
           ref.read(syncErrorProvider.notifier).set(_saveFailMsg);
         }
@@ -86,24 +182,89 @@ class LibraryNotifier extends Notifier<List<Book>> {
     return done.future;
   }
 
+  String _draftScope() =>
+      ref.read(parentProfileProvider).asData?.value?.id ?? 'default';
+
+  void _loadPersistedDrafts() {
+    _dirtyPages.clear();
+    _pendingDrafts.clear();
+    for (final raw in _store.readPendingPageDrafts(_draftScope())) {
+      final draft = _PendingPageDraft.fromJson(raw);
+      if (draft != null) {
+        _pendingDrafts[draft.pageId] = draft;
+        _dirtyPages[draft.pageId] = draft.bookId;
+      }
+    }
+  }
+
+  void _persistPendingDrafts() {
+    if (!_remote) return;
+    unawaited(
+      _store.writePendingPageDrafts(
+        _draftScope(),
+        [for (final d in _pendingDrafts.values) d.toJson()],
+      ),
+    );
+  }
+
+  void _recordPendingDraft(String bookId, StoryPage page) {
+    _dirtyPages[page.id] = bookId;
+    _pendingDrafts[page.id] = _PendingPageDraft.fromPage(bookId, page);
+    _persistPendingDrafts();
+  }
+
+  void _clearPendingDraft(String pageId) {
+    final removedDirty = _dirtyPages.remove(pageId) != null;
+    final removedDraft = _pendingDrafts.remove(pageId) != null;
+    if (removedDirty || removedDraft) {
+      _persistPendingDrafts();
+    }
+  }
+
+  void _clearPendingDraftsForBook(String bookId) {
+    final toRemove = <String>[
+      for (final entry in _dirtyPages.entries)
+        if (entry.value == bookId) entry.key,
+      for (final entry in _pendingDrafts.entries)
+        if (entry.value.bookId == bookId) entry.key,
+    ];
+    if (toRemove.isEmpty) return;
+    for (final pageId in toRemove) {
+      _dirtyPages.remove(pageId);
+      _pendingDrafts.remove(pageId);
+    }
+    _persistPendingDrafts();
+  }
+
   Future<void> _syncPageNow(String bookId, String pageId) async {
     final book = byId(bookId);
-    if (book == null) return;
-    final idx = book.pages.indexWhere((p) => p.id == pageId);
-    if (idx < 0) return;
-    final page = book.pages[idx];
+    final inMemoryPage = book?.pages.where((p) => p.id == pageId).firstOrNull;
+    final pendingDraft = _pendingDrafts[pageId];
+    final page = inMemoryPage ?? pendingDraft?.toStoryPage();
+    if (page == null) return;
+    final idx = book?.pages.indexWhere((p) => p.id == pageId) ?? -1;
+    final snapshotText = page.text;
+    final pageNum = page.pageNumber ?? (idx >= 0 ? idx + 1 : 1);
     await _repo.savePage(
       bookId: bookId,
       page: page,
-      pageNumber: (idx + 1).clamp(1, 30),
-      beforeInsert: book.isCollaborative
-          ? () => _repo.setTurn(bookId, page.authorChildId)
-          : null,
+      pageNumber: pageNum,
     );
+    // Only clear dirty flag & persisted draft if the child hasn't typed even newer text while saving.
+    final latest = byId(bookId)?.pages.where((p) => p.id == pageId).firstOrNull;
+    if (latest == null || latest.text == snapshotText) {
+      _clearPendingDraft(pageId);
+    }
   }
 
   void _schedulePageSync(String bookId, String pageId) {
     if (!_syncable(bookId)) return;
+    final page = byId(bookId)?.pages.where((p) => p.id == pageId).firstOrNull;
+    if (page != null) {
+      _recordPendingDraft(bookId, page);
+    } else {
+      _dirtyPages[pageId] = bookId;
+    }
     _debounce[pageId]?.cancel();
     _debounce[pageId] = Timer(const Duration(milliseconds: 700), () {
       _debounce.remove(pageId);
@@ -111,24 +272,281 @@ class LibraryNotifier extends Notifier<List<Book>> {
     });
   }
 
-  /// Loads this family's books from Supabase (sample book stays at the end).
+  /// Flushes every debounced or previously-failed page save before refreshing.
+  Future<void> retryPendingSync() async {
+    if (!_remote) return;
+    for (final timer in _debounce.values) {
+      timer.cancel();
+    }
+    _debounce.clear();
+    final pending = Map<String, String>.from(_dirtyPages);
+    var allSaved = true;
+    for (final entry in pending.entries) {
+      final ok = await _enqueue(() => _syncPageNow(entry.value, entry.key));
+      if (!ok) allSaved = false;
+    }
+    if (allSaved) {
+      await refresh();
+    }
+  }
+
+  /// Loads this family's books from Supabase while preserving both unacknowledged
+  /// local drafts AND any page edited/saved after this fetch began.
   Future<void> refresh() async {
     if (!_remote) return;
     try {
+      // Flush any active debounce timers first so in-flight typing isn't dropped.
+      if (_debounce.isNotEmpty) {
+        final activeTimers = Map<String, Timer>.from(_debounce);
+        _debounce.clear();
+        for (final entry in activeTimers.entries) {
+          entry.value.cancel();
+          final bId = _dirtyPages[entry.key];
+          if (bId != null) {
+            await _enqueue(() => _syncPageNow(bId, entry.key));
+          }
+        }
+      }
       await _tail;
+
+      // Capture epoch right BEFORE hitting the server. Any local edit (even one
+      // that finishes saving before this slow refresh returns) will have a higher
+      // epoch and will win over the stale fetch response.
+      final fetchStartEpoch = _mutationEpoch;
+
       final fetched = await _repo.fetchBooks();
-      final hydrated = await Future.wait(fetched.map(_hydrateArt));
+      final recentByBook = await _repo.fetchRecentActivity();
+      final hydrated = await Future.wait(
+        fetched.map((b) async {
+          final withArt = await _hydrateArt(b);
+          final evs = recentByBook[b.id];
+          return evs == null ? withArt : withArt.copyWith(activity: evs);
+        }),
+      );
       if (!ref.mounted) return;
-      state = [...hydrated, ...state.where((b) => b.isSample)];
-      ref.read(syncErrorProvider.notifier).set(null);
+      state = [
+        ...mergeFetchedWithLocalRevisions(
+          hydrated,
+          fetchStartEpoch: fetchStartEpoch,
+        ),
+        ...state.where((b) => b.isSample),
+      ];
+      if (_dirtyPages.isEmpty) {
+        ref.read(syncErrorProvider.notifier).set(null);
+      } else {
+        // Attempt to flush any locally persisted or previously failed page
+        // drafts now that remote books are loaded. Failures keep the drafts
+        // in state and LocalStore and surface the retry banner.
+        final pending = Map<String, String>.from(_dirtyPages);
+        for (final entry in pending.entries) {
+          if (_debounce.containsKey(entry.key)) continue;
+          if (byId(entry.value) == null) continue;
+          await _enqueue(() => _syncPageNow(entry.value, entry.key));
+        }
+      }
     } catch (e) {
-      debugPrint('StoryPals refresh error: $e');
+      debugPrint('BookFort refresh error: $e');
       if (ref.mounted) {
         ref
             .read(syncErrorProvider.notifier)
             .set('Could not load your books. Check your connection.');
       }
     }
+  }
+
+  /// Merges server-fetched books against any currently dirty local page drafts
+  /// AND any page edited/saved after [fetchStartEpoch] (even if its save
+  /// already completed while this slow refresh was still in flight).
+  @visibleForTesting
+  List<Book> mergeFetchedWithLocalRevisions(
+    List<Book> remoteBooks, {
+    required int fetchStartEpoch,
+  }) {
+    final protectedPageIds = <String, String>{
+      ..._dirtyPages,
+      for (final entry in _pageEpochs.entries)
+        if (entry.value.$2 > fetchStartEpoch) entry.key: entry.value.$1,
+    };
+    if (protectedPageIds.isEmpty) return remoteBooks;
+
+    final latestLocal = <String, StoryPage>{};
+    for (final entry in protectedPageIds.entries) {
+      final localPage =
+          byId(entry.value)
+              ?.pages
+              .where((p) => p.id == entry.key)
+              .firstOrNull ??
+          _pendingDrafts[entry.key]?.toStoryPage();
+      if (localPage != null) {
+        latestLocal[entry.key] = localPage;
+      }
+    }
+    if (latestLocal.isEmpty) return remoteBooks;
+
+    return [
+      for (final remote in remoteBooks)
+        () {
+          final mergedPages = <StoryPage>[
+            for (final p in remote.pages)
+              latestLocal.containsKey(p.id)
+                  ? p.copyWith(
+                      text: latestLocal[p.id]!.text,
+                      pageNumber: latestLocal[p.id]!.pageNumber,
+                    )
+                  : p,
+          ];
+          for (final entry in latestLocal.entries) {
+            if (protectedPageIds[entry.key] == remote.id &&
+                !mergedPages.any((p) => p.id == entry.key)) {
+              mergedPages.add(entry.value);
+            }
+          }
+          mergedPages.sort((a, b) {
+            final ae = a.isAlternateEnding ? 1 : 0;
+            final be = b.isAlternateEnding ? 1 : 0;
+            if (ae != be) return ae.compareTo(be);
+            return (a.pageNumber ?? 9999).compareTo(b.pageNumber ?? 9999);
+          });
+          return remote.copyWith(pages: mergedPages);
+        }(),
+    ];
+  }
+
+  /// Exposes the current mutation epoch for testing slow-refresh merges.
+  @visibleForTesting
+  int get currentMutationEpochForTest => _mutationEpoch;
+
+  /// Records a story milestone locally and (when in cloud mode) in `book_activity`.
+  void _logEvent({
+    required String bookId,
+    required BookEventType type,
+    required String summary,
+    String? actorChildId,
+    Map<String, dynamic>? snapshot,
+  }) {
+    final book = byId(bookId);
+    if (book == null || book.isSample) return;
+    final actorId = actorChildId ?? ref.read(activeKidProvider)?.id;
+    final event = BookActivityEvent(
+      id: _nid('evt'),
+      bookId: bookId,
+      actorChildId: actorId,
+      eventType: type,
+      summary: summary,
+      snapshot: snapshot,
+      createdAt: DateTime.now(),
+    );
+    _update(
+      bookId,
+      (b) => b.copyWith(activity: [event, ...b.activity].take(50).toList()),
+    );
+    if (_syncable(bookId)) {
+      _enqueue(() async {
+        try {
+          await _repo.insertActivity(event);
+        } catch (e) {
+          // Do not surface a blocking sync error if the activity table isn't migrated yet.
+          debugPrint('BookFort activity log skipped: $e');
+        }
+      });
+    }
+  }
+
+  /// Restores a page's text AND artwork from a snapshot event.
+  /// In cloud mode, persists the complete snapshot atomically via the server
+  /// `restore_page_snapshot` RPC and only reports success after acknowledgement.
+  /// Returns `null` on success, or an error message on failure.
+  Future<String?> restorePageFromEvent(
+    String bookId,
+    BookActivityEvent event,
+  ) async {
+    final pageId = event.snapshotPageId;
+    final text = event.snapshotText;
+    if (pageId == null || text == null) {
+      return 'This history item cannot be restored.';
+    }
+    final book = byId(bookId);
+    if (book == null || book.isPublished) {
+      return 'Reopen the book before restoring an earlier page.';
+    }
+    final idx = book.pages.indexWhere((p) => p.id == pageId);
+    if (idx < 0) return 'That page is no longer in this book.';
+    final targetPage = book.pages[idx];
+    final active = ref.read(activeKidProvider);
+    if (active != null && targetPage.authorChildId != active.id) {
+      return 'You can only restore pages that you wrote.';
+    }
+
+    if (_syncable(bookId)) {
+      _debounce.remove(pageId)?.cancel();
+      // Wait for any earlier queued writes (e.g. activity insert) to settle first.
+      await _enqueue(() async {});
+      try {
+        final row = await _repo.restorePageSnapshot(
+          bookId: bookId,
+          eventId: event.id,
+        );
+        final restoredPath = row['image_path'] as String?;
+        String? freshUrl = event.snapshotImageRef;
+        if (restoredPath != null &&
+            restoredPath.isNotEmpty &&
+            AiService.isSignedUrlExpired(freshUrl)) {
+          freshUrl = await _ai.resolveImageUrl(
+            bookId: bookId,
+            imagePath: restoredPath,
+            forceRefresh: true,
+          );
+        }
+        _clearPendingDraft(pageId);
+        _updatePage(
+          bookId,
+          pageId,
+          (p) => p.copyWith(
+            text: row['text'] as String? ?? text,
+            imageRef: freshUrl ?? p.imageRef,
+            imagePath: restoredPath ?? p.imagePath,
+            scene: event.snapshotScene ?? p.scene,
+            clearModeration: true,
+            clearNote: true,
+          ),
+        );
+        _pageEpochs[pageId] = (bookId, ++_mutationEpoch);
+        await refresh();
+        return null;
+      } catch (e) {
+        debugPrint('BookFort snapshot restore error: $e');
+        return 'Could not restore that version right now. Check your connection and try again.';
+      }
+    }
+
+    _updatePage(
+      bookId,
+      pageId,
+      (p) => p.copyWith(
+        text: text,
+        imageRef: event.snapshotImageRef ?? p.imageRef,
+        imagePath: event.snapshotImagePath ?? p.imagePath,
+        scene: event.snapshotScene ?? p.scene,
+        clearNote: true,
+      ),
+    );
+    final who = active?.nickname ?? 'An author';
+    _logEvent(
+      bookId: bookId,
+      type: BookEventType.pageRestored,
+      actorChildId: active?.id,
+      summary: '$who restored Page ${idx + 1} from history',
+      snapshot: {
+        'page_id': pageId,
+        'page_number': idx + 1,
+        'text': text,
+        if (event.snapshotImagePath != null)
+          'image_path': event.snapshotImagePath,
+        if (event.snapshotImageRef != null) 'image_ref': event.snapshotImageRef,
+        if (event.snapshotScene != null) 'scene': event.snapshotScene,
+      },
+    );
+    return null;
   }
 
   /// Mints signed URLs for every stored image in one batch per book.
@@ -173,6 +591,7 @@ class LibraryNotifier extends Notifier<List<Book>> {
         authorName: 'Maya',
       );
       if (parent != null && parent.hasVerifiedConsent) {
+        _loadPersistedDrafts();
         Future.microtask(refresh);
       }
       return [sample];
@@ -254,19 +673,33 @@ class LibraryNotifier extends Notifier<List<Book>> {
       turnMode: authors.length < 2 ? TurnMode.solo : turnMode,
       currentTurnChildId: authors.first.id,
       authors: [
-        for (final a in authors)
+        for (var i = 0; i < authors.length; i++)
           BookAuthor(
-            childId: a.id,
-            nickname: a.nickname,
-            avatarKey: a.avatarKey,
+            childId: authors[i].id,
+            nickname: authors[i].nickname,
+            avatarKey: authors[i].avatarKey,
+            isOwner: i == 0,
           ),
       ],
-      pages: [StoryPage(id: _id('page'), authorChildId: authors.first.id)],
+      pages: [
+        StoryPage(
+          id: _id('page'),
+          authorChildId: authors.first.id,
+          pageNumber: 1,
+        ),
+      ],
       createdAt: now,
       updatedAt: now,
     );
     state = [book, ...state];
     _save();
+    _logEvent(
+      bookId: id,
+      type: BookEventType.bookCreated,
+      actorChildId: authors.first.id,
+      summary:
+          '${authors.first.nickname} started "${book.title}" in ${book.artStyle.name} style',
+    );
     return book;
   }
 
@@ -300,19 +733,34 @@ class LibraryNotifier extends Notifier<List<Book>> {
       turnMode: mode,
       currentTurnChildId: authors.first.id,
       authors: [
-        for (final a in authors)
+        for (var i = 0; i < authors.length; i++)
           BookAuthor(
-            childId: a.id,
-            nickname: a.nickname,
-            avatarKey: a.avatarKey,
+            childId: authors[i].id,
+            nickname: authors[i].nickname,
+            avatarKey: authors[i].avatarKey,
+            isOwner: i == 0,
           ),
       ],
-      pages: [StoryPage(id: _uuid.v4(), authorChildId: authors.first.id)],
+      pages: [
+        StoryPage(
+          id: _uuid.v4(),
+          authorChildId: authors.first.id,
+          pageNumber: 1,
+        ),
+      ],
       createdAt: now,
       updatedAt: now,
     );
     state = [book, ...state];
+    _recordPendingDraft(id, book.pages.first);
     _enqueue(() => _syncPageNow(id, book.pages.first.id));
+    _logEvent(
+      bookId: id,
+      type: BookEventType.bookCreated,
+      actorChildId: authors.first.id,
+      summary:
+          '${authors.first.nickname} started "${book.title}" in ${book.artStyle.name} style',
+    );
     return book;
   }
 
@@ -336,6 +784,12 @@ class LibraryNotifier extends Notifier<List<Book>> {
         ),
       );
     }
+    final who = ref.read(activeKidProvider)?.nickname ?? 'An author';
+    _logEvent(
+      bookId: bookId,
+      type: BookEventType.bookUpdated,
+      summary: '$who updated the title & idea for "$cleanTitle"',
+    );
   }
 
   void rename(String bookId, String title) {
@@ -346,36 +800,49 @@ class LibraryNotifier extends Notifier<List<Book>> {
 
   void deleteBook(String bookId) {
     final sync = _syncable(bookId);
+    _clearPendingDraftsForBook(bookId);
     state = state.where((b) => b.id != bookId).toList();
     _save();
     if (sync) _enqueue(() => _repo.deleteBook(bookId));
   }
 
-  /// Publishes the book if all pages and characters already have an explicit
-  /// moderation pass for their exact text. Use [verifyAndPublish] to run
-  /// moderation checks before publishing.
-  bool publish(String bookId) {
+  /// Publishes the book locally if it has at least one written page and all
+  /// pages and characters already have an explicit moderation pass for their
+  /// exact text. Use [verifyAndPublish] to run moderation checks and wait for
+  /// cloud persistence before confirming publication.
+  bool publish(String bookId, {bool syncRemote = true}) {
     final book = byId(bookId);
     if (book == null) return false;
-    final allPagesClean = book.pages
-        .where((p) => p.hasText)
-        .every((p) => p.hasVerifiedModeration);
+    if (book.isPublished) return true;
+    final writtenPages = book.pages.where((p) => p.hasText).toList();
+    if (writtenPages.isEmpty) return false;
+    final allPagesClean = writtenPages.every((p) => p.hasVerifiedModeration);
     final allCharsClean = book.characters.every((c) => c.hasVerifiedModeration);
     if (!allPagesClean || !allCharsClean) {
       return false;
     }
     _update(bookId, (b) => b.copyWith(status: BookStatus.published));
-    if (_syncable(bookId)) {
+    if (syncRemote && _syncable(bookId)) {
       _enqueue(() => _repo.setStatus(bookId, BookStatus.published));
     }
+    final who = ref.read(activeKidProvider)?.nickname ?? book.byline;
+    _logEvent(
+      bookId: bookId,
+      type: BookEventType.bookPublished,
+      summary:
+          '$who published "${book.title}" (${book.pages.length} pages, ${book.totalWords} words)',
+    );
     return true;
   }
 
-  /// Requires an explicit moderation pass for the exact text of every page and
-  /// character in the book before sharing or publishing.
+  /// Requires at least one written page and an explicit moderation pass for
+  /// the exact text of every page and character before sharing or publishing.
   Future<String?> verifyBookForSharing(String bookId) async {
     final book = byId(bookId);
     if (book == null) return 'Book not found.';
+    if (book.pages.where((p) => p.hasText).isEmpty) {
+      return 'Write at least one page before publishing or sharing your book!';
+    }
     final nicknames = book.authors.map((a) => a.nickname).toList();
 
     // 1. Check book title and story idea.
@@ -477,20 +944,63 @@ class LibraryNotifier extends Notifier<List<Book>> {
     return null;
   }
 
-  Future<String?> verifyAndPublish(String bookId) async {
+  Future<String?> verifyAndPublish(String bookId) {
+    final existing = _inFlightPublish[bookId];
+    if (existing != null) return existing;
+    if (byId(bookId)?.isPublished == true) return Future.value();
+
+    final future = _runVerifyAndPublish(bookId);
+    _inFlightPublish[bookId] = future;
+    return future.whenComplete(() => _inFlightPublish.remove(bookId));
+  }
+
+  Future<String?> _runVerifyAndPublish(String bookId) async {
     final err = await verifyBookForSharing(bookId);
     if (err != null) return err;
-    if (!publish(bookId)) {
+
+    // Wait for pending page saves and the server status update to succeed
+    // before marking the book published and celebrating.
+    if (_syncable(bookId)) {
+      final book = byId(bookId);
+      if (book == null) return 'Book not found.';
+      for (final p in book.pages) {
+        if (_debounce.containsKey(p.id) || _dirtyPages.containsKey(p.id)) {
+          _debounce.remove(p.id)?.cancel();
+          final pageSaved = await _enqueue(() => _syncPageNow(bookId, p.id));
+          if (!pageSaved) {
+            return 'Could not save your latest pages before publishing. Check your connection and try again.';
+          }
+        }
+      }
+      final statusSaved = await _enqueue(
+        () => _repo.setStatus(bookId, BookStatus.published),
+      );
+      if (!statusSaved) {
+        return 'Could not publish right now. Check your connection and try again.';
+      }
+      if (!publish(bookId, syncRemote: false)) {
+        // Revert server status if local text changed while saving.
+        _enqueue(() => _repo.setStatus(bookId, BookStatus.draft));
+        return 'Some pages were edited during checking. Please try again.';
+      }
+      return null;
+    }
+
+    if (!publish(bookId, syncRemote: false)) {
       return 'Some pages were edited during checking. Please try again.';
     }
     return null;
   }
 
-  void reopen(String bookId) {
-    _update(bookId, (b) => b.copyWith(status: BookStatus.draft));
+  Future<String?> reopen(String bookId) async {
     if (_syncable(bookId)) {
-      _enqueue(() => _repo.setStatus(bookId, BookStatus.draft));
+      final ok = await _enqueue(() => _repo.setStatus(bookId, BookStatus.draft));
+      if (!ok) {
+        return 'Could not reopen the book right now. Check your connection and try again.';
+      }
     }
+    _update(bookId, (b) => b.copyWith(status: BookStatus.draft));
+    return null;
   }
 
   // ------------------------------------------------------------- characters
@@ -501,6 +1011,7 @@ class LibraryNotifier extends Notifier<List<Book>> {
     required String species,
     required String description,
     required String createdBy,
+    VoidCallback? onSaved,
   }) async {
     final existing = byId(bookId);
     if (_remote && (existing == null || existing.isSample)) return _sampleMsg;
@@ -522,15 +1033,27 @@ class LibraryNotifier extends Notifier<List<Book>> {
         return _saveFailMsg;
       }
     }
+    onSaved?.call();
+    final creator = existing?.authorById(createdBy)?.nickname ??
+        ref.read(activeKidProvider)?.nickname ??
+        'An author';
+    _logEvent(
+      bookId: bookId,
+      type: BookEventType.characterAdded,
+      actorChildId: createdBy,
+      summary: '$creator invented ${character.name} (${character.species})',
+    );
     return paintCharacter(bookId, character.id);
   }
 
   void addCharacterDetail(String bookId, String charId, String detail) {
+    final trimmed = detail.trim();
+    final charName = byId(bookId)?.characterById(charId)?.name ?? 'a character';
     _updateCharacter(
       bookId,
       charId,
       (c) => c.copyWith(
-        extraDetails: [...c.extraDetails, detail.trim()],
+        extraDetails: [...c.extraDetails, trimmed],
         clearModeration: true,
       ),
     );
@@ -540,6 +1063,12 @@ class LibraryNotifier extends Notifier<List<Book>> {
         if (c != null) await _repo.updateCharacterDetails(charId, c.extraDetails);
       });
     }
+    final who = ref.read(activeKidProvider)?.nickname ?? 'Co-author';
+    _logEvent(
+      bookId: bookId,
+      type: BookEventType.characterUpdated,
+      summary: '$who added "$trimmed" to $charName',
+    );
   }
 
   void removeCharacter(String bookId, String charId, {bool remoteToo = true}) {
@@ -657,11 +1186,14 @@ class LibraryNotifier extends Notifier<List<Book>> {
     final page = StoryPage(
       id: _nid('page'),
       authorChildId: authorId,
+      pageNumber: _nextPageNumber(book, ending: ending),
       isAlternateEnding: ending,
       characterIds: last?.characterIds ?? const [],
     );
+    _pageEpochs[page.id] = (bookId, ++_mutationEpoch);
     _update(bookId, (b) => b.copyWith(pages: [...b.pages, page]));
     if (_syncable(bookId)) {
+      _recordPendingDraft(bookId, page);
       _enqueue(() async {
         await _syncPageNow(bookId, page.id);
         for (final cid in page.characterIds) {
@@ -669,19 +1201,243 @@ class LibraryNotifier extends Notifier<List<Book>> {
         }
       });
     }
+    final pageNum = (byId(bookId)?.pages.length ?? 1);
+    final who =
+        book.authorById(authorId)?.nickname ??
+        ref.read(activeKidProvider)?.nickname ??
+        'An author';
+    _logEvent(
+      bookId: bookId,
+      type: BookEventType.pageAdded,
+      actorChildId: authorId,
+      summary: ending
+          ? '$who started an alternate ending'
+          : '$who added Page $pageNum',
+    );
     return page;
   }
 
-  void deletePage(String bookId, String pageId) {
+  /// Deletes a page. In cloud mode, waits for the server's transactional
+  /// `delete_page_and_renumber` RPC to succeed BEFORE mutating local state so
+  /// device and server page numbers never diverge.
+  Future<String?> deletePage(String bookId, String pageId) async {
+    final book = byId(bookId);
+    if (book == null || book.isPublished) return 'Reopen the book first.';
+    final target = book.pages.where((p) => p.id == pageId).firstOrNull;
+    if (target == null) return null;
+    final active = ref.read(activeKidProvider);
+    if (active != null && target.authorChildId != active.id) {
+      return 'You can only delete pages that you wrote.';
+    }
+
     _debounce.remove(pageId)?.cancel();
-    if (_syncable(bookId)) _enqueue(() => _repo.deletePage(pageId));
-    _update(
-      bookId,
-      (b) => b.copyWith(pages: b.pages.where((p) => p.id != pageId).toList()),
+    if (_syncable(bookId)) {
+      final ok = await _enqueue(() => _repo.deletePage(pageId));
+      if (!ok) {
+        return 'Could not delete that page right now. Check your connection and try again.';
+      }
+    }
+    _clearPendingDraft(pageId);
+    _pageEpochs.remove(pageId);
+    _update(bookId, (b) {
+      final remaining = b.pages.where((p) => p.id != pageId).toList();
+      // Keep local page numbers aligned with the server's delete_page_and_renumber RPC.
+      var mainNum = 0;
+      final renumbered = <StoryPage>[
+        for (final p in remaining)
+          p.isAlternateEnding ? p : p.copyWith(pageNumber: ++mainNum),
+      ];
+      return b.copyWith(pages: renumbered);
+    });
+    return null;
+  }
+
+  Future<bool> _flushBookPages(String bookId) async {
+    if (!_syncable(bookId)) return true;
+    final book = byId(bookId);
+    if (book == null) return false;
+    for (final p in book.pages) {
+      if (_debounce.containsKey(p.id) || _dirtyPages.containsKey(p.id)) {
+        _debounce.remove(p.id)?.cancel();
+        final saved = await _enqueue(() => _syncPageNow(bookId, p.id));
+        if (!saved) return false;
+      }
+    }
+    return true;
+  }
+
+  /// Inserts a new main page at 1-based [position] (1..mainPages.length + 1),
+  /// shifting later pages down by 1 atomically on the server and locally.
+  Future<(StoryPage?, String?)> insertPageAt(
+    String bookId,
+    String authorId, {
+    required int position,
+  }) async {
+    final book = byId(bookId);
+    if (book == null) return (null, 'Book not found.');
+    if (book.isPublished) return (null, 'Reopen the book first.');
+    if (_remote && book.isSample) return (null, _sampleMsg);
+
+    final mainPages = book.mainPages;
+    if (mainPages.length >= kMaxMainPagesPerBook) {
+      return (null, 'This book already has $kMaxMainPagesPerBook pages.');
+    }
+    if (book.isCollaborative &&
+        book.turnMode == TurnMode.takeTurns &&
+        book.currentTurnChildId != null &&
+        book.currentTurnChildId != authorId) {
+      return (null, 'Wait for your turn before inserting a page.');
+    }
+
+    final targetPos = position.clamp(1, mainPages.length + 1);
+    final inheritFrom = targetPos > 1
+        ? mainPages[targetPos - 2]
+        : (mainPages.isNotEmpty ? mainPages.first : null);
+    final newPage = StoryPage(
+      id: _nid('page'),
+      authorChildId: authorId,
+      pageNumber: targetPos,
+      characterIds: inheritFrom?.characterIds ?? const [],
     );
+
+    if (_syncable(bookId)) {
+      final flushed = await _flushBookPages(bookId);
+      if (!flushed) {
+        return (
+          null,
+          'Could not save your latest words first. Check your connection and try again.',
+        );
+      }
+      final ok = await _enqueue(() async {
+        await _repo.insertPageAt(
+          bookId: bookId,
+          pageId: newPage.id,
+          authorChildId: authorId,
+          position: targetPos,
+        );
+        for (final cid in newPage.characterIds) {
+          await _repo.setPageCharacter(newPage.id, cid, present: true);
+        }
+      });
+      if (!ok) {
+        return (
+          null,
+          'Could not insert a page right now. Make sure the latest database update is applied and check your connection.',
+        );
+      }
+    }
+
+    final epoch = ++_mutationEpoch;
+    _update(bookId, (b) {
+      final mains = [...b.mainPages];
+      final insertIdx = (targetPos - 1).clamp(0, mains.length);
+      mains.insert(insertIdx, newPage);
+      final renumberedMains = [
+        for (var i = 0; i < mains.length; i++)
+          mains[i].copyWith(pageNumber: i + 1),
+      ];
+      for (final p in renumberedMains) {
+        _pageEpochs[p.id] = (bookId, epoch);
+      }
+      return b.copyWith(pages: [...renumberedMains, ...b.endings]);
+    });
+
+    final who =
+        book.authorById(authorId)?.nickname ??
+        ref.read(activeKidProvider)?.nickname ??
+        'An author';
+    _logEvent(
+      bookId: bookId,
+      type: BookEventType.pageAdded,
+      actorChildId: authorId,
+      summary: '$who inserted Page $targetPos',
+    );
+    return (newPage, null);
+  }
+
+  /// Rearranges all main pages in [bookId] to match [orderedMainPageIds].
+  /// Waits for the server's transactional RPC before updating local state.
+  Future<String?> reorderMainPages(
+    String bookId,
+    List<String> orderedMainPageIds,
+  ) async {
+    final book = byId(bookId);
+    if (book == null) return 'Book not found.';
+    if (book.isPublished) return 'Reopen the book first.';
+    if (_remote && book.isSample) return _sampleMsg;
+
+    final currentMains = book.mainPages;
+    if (orderedMainPageIds.length != currentMains.length) {
+      return 'Page list is out of date. Please try again.';
+    }
+    final byPageId = {for (final p in currentMains) p.id: p};
+    if (orderedMainPageIds.toSet().length != currentMains.length ||
+        orderedMainPageIds.any((id) => !byPageId.containsKey(id))) {
+      return 'Page list is out of date. Please try again.';
+    }
+
+    var changed = false;
+    for (var i = 0; i < currentMains.length; i++) {
+      if (currentMains[i].id != orderedMainPageIds[i]) {
+        changed = true;
+        break;
+      }
+    }
+    if (!changed) return null;
+
+    final active = ref.read(activeKidProvider);
+    if (book.isCollaborative &&
+        book.turnMode == TurnMode.takeTurns &&
+        book.currentTurnChildId != null &&
+        active != null &&
+        book.currentTurnChildId != active.id) {
+      return 'Wait for your turn before rearranging pages.';
+    }
+
+    if (_syncable(bookId)) {
+      final flushed = await _flushBookPages(bookId);
+      if (!flushed) {
+        return 'Could not save your latest words first. Check your connection and try again.';
+      }
+      final ok = await _enqueue(
+        () => _repo.reorderMainPages(
+          bookId: bookId,
+          pageIds: orderedMainPageIds,
+        ),
+      );
+      if (!ok) {
+        return 'Could not rearrange pages right now. Make sure the latest database update is applied and check your connection.';
+      }
+    }
+
+    final epoch = ++_mutationEpoch;
+    _update(bookId, (b) {
+      final map = {for (final p in b.mainPages) p.id: p};
+      final reordered = <StoryPage>[];
+      for (var i = 0; i < orderedMainPageIds.length; i++) {
+        final p = map[orderedMainPageIds[i]];
+        if (p != null) {
+          reordered.add(p.copyWith(pageNumber: i + 1));
+          _pageEpochs[p.id] = (bookId, epoch);
+        }
+      }
+      return b.copyWith(pages: [...reordered, ...b.endings]);
+    });
+
+    final who =
+        ref.read(activeKidProvider)?.nickname ??
+        (book.authors.isNotEmpty ? book.authors.first.nickname : 'An author');
+    _logEvent(
+      bookId: bookId,
+      type: BookEventType.bookUpdated,
+      actorChildId: ref.read(activeKidProvider)?.id,
+      summary: '$who rearranged the pages',
+    );
+    return null;
   }
 
   void updatePageText(String bookId, String pageId, String text) {
+    _pageEpochs[pageId] = (bookId, ++_mutationEpoch);
     _updatePage(bookId, pageId, (p) => p.copyWith(text: text, clearNote: true));
     _schedulePageSync(bookId, pageId);
   }
@@ -709,10 +1465,15 @@ class LibraryNotifier extends Notifier<List<Book>> {
     });
   }
 
-  /// Safety-checks the child's exact page draft, then paints that exact draft.
-  /// Returns a kid-friendly message when something needs fixing or if the draft
-  /// changed during moderation.
-  Future<String?> illustratePage(String bookId, String pageId) async {
+  /// Safety-checks the child's exact page draft (and optional art direction),
+  /// then paints that exact draft. Returns a kid-friendly message when
+  /// something needs fixing or if the draft changed during moderation.
+  Future<String?> illustratePage(
+    String bookId,
+    String pageId, {
+    String? artNote,
+    String? referencePageImagePath,
+  }) async {
     var book = byId(bookId);
     if (book == null) return null;
     var snapshotPage = book.pages.where((p) => p.id == pageId).firstOrNull;
@@ -797,7 +1558,26 @@ class LibraryNotifier extends Notifier<List<Book>> {
         page: approvedPage,
         moderationToken: check.moderationToken,
         textHash: check.textHash,
+        artNote: artNote,
+        referencePageImagePath: referencePageImagePath,
       );
+
+      final unchangedRemotePath =
+          result.imagePath != null &&
+          result.imagePath!.isNotEmpty &&
+          result.imagePath == snapshotPage.imagePath;
+      final missingRemotePath =
+          _remote && (result.imagePath == null || result.imagePath!.isEmpty);
+      if (unchangedRemotePath || missingRemotePath) {
+        const failMsg =
+            'Painting didn\'t finish—your previous picture is safe. Tap Repaint to try again!';
+        _updatePage(
+          bookId,
+          pageId,
+          (p) => p.copyWith(status: GenStatus.failed, note: failMsg),
+        );
+        return failMsg;
+      }
 
       String? postPaintNote;
       _updatePage(bookId, pageId, (p) {
@@ -817,6 +1597,28 @@ class LibraryNotifier extends Notifier<List<Book>> {
           status: GenStatus.ready,
         );
       });
+      final latest = byId(bookId);
+      final pageIdx = latest?.pages.indexWhere((p) => p.id == pageId) ?? -1;
+      final pageLabel = pageIdx >= 0 ? 'Page ${pageIdx + 1}' : 'a page';
+      final who =
+          latest?.authorById(approvedPage.authorChildId)?.nickname ??
+          ref.read(activeKidProvider)?.nickname ??
+          'An author';
+      _logEvent(
+        bookId: bookId,
+        type: BookEventType.pagePainted,
+        actorChildId: approvedPage.authorChildId,
+        summary: '$who painted $pageLabel (${approvedPage.wordCount} words)',
+        snapshot: {
+          'page_id': pageId,
+          'page_number': pageIdx + 1,
+          'text': textToIllustrate,
+          if (result.imagePath != null) 'image_path': result.imagePath,
+          if (result.imageUrl != null && result.imageUrl!.isNotEmpty)
+            'image_ref': result.imageUrl,
+          if (result.scene != null) 'scene': result.scene,
+        },
+      );
       return postPaintNote;
     } catch (e) {
       _updatePage(
@@ -887,33 +1689,223 @@ class LibraryNotifier extends Notifier<List<Book>> {
     return byId(bookId);
   }
 
-  /// Take-turns mode: hands the book to the next co-author and opens a
-  /// fresh page for them. Returns the next author's child id.
-  String? passTurn(String bookId, String fromChildId) {
-    final book = byId(bookId);
-    if (book == null) return null;
+  /// Take-turns mode: hands the book to the next co-author.
+  /// - Flushes & moderates any unmoderated pages written by [fromChildId] so
+  ///   a remote friend immediately sees them (RLS hides unmoderated friend pages).
+  /// - Returns `(nextChildId, errorMessage)`. If `errorMessage != null`, the
+  ///   turn was not handed off yet.
+  Future<(String?, String?)> passTurn(String bookId, String fromChildId) async {
+    var book = byId(bookId);
+    if (book == null) return (null, 'Book not found.');
     final next = book.nextAuthorAfter(fromChildId);
-    if (next == null) return null;
-    final page = StoryPage(
-      id: _nid('page'),
-      authorChildId: next,
-      characterIds: book.mainPages.isEmpty
-          ? const []
-          : book.mainPages.last.characterIds,
-    );
-    _update(
-      bookId,
-      (b) => b.copyWith(currentTurnChildId: next, pages: [...b.pages, page]),
-    );
-    if (_syncable(bookId)) {
-      _enqueue(() async {
-        await _syncPageNow(bookId, page.id);
-        for (final cid in page.characterIds) {
-          await _repo.setPageCharacter(page.id, cid, present: true);
+    if (next == null || next == fromChildId) return (null, null);
+
+    final nextIsLocal = ref.read(childrenProvider.notifier).byId(next) != null;
+
+    // For cross-family handoff, save and moderate every written page by the
+    // outgoing author so RLS makes them visible to the receiving friend.
+    if (!nextIsLocal && _syncable(bookId)) {
+      final nicknames = book.authors.map((a) => a.nickname).toList();
+      final outgoingPages = book.pages
+          .where((p) => p.authorChildId == fromChildId && p.hasText)
+          .toList();
+      for (final p in outgoingPages) {
+        _debounce.remove(p.id)?.cancel();
+        final saved = await _enqueue(() => _syncPageNow(bookId, p.id));
+        if (!saved) return (null, _saveFailMsg);
+
+        if (!p.hasVerifiedModeration) {
+          final check = await _ai.moderate(
+            p.text,
+            book.ageBand,
+            bookId: bookId,
+            subjectType: 'page',
+            subjectId: p.id,
+            nicknames: nicknames,
+          );
+          if (!check.allowed) {
+            _updatePage(
+              bookId,
+              p.id,
+              (cur) => cur.copyWith(note: check.reason, clearModeration: true),
+            );
+            return (
+              null,
+              check.reason ??
+                  'Check your page words before passing the turn to your friend!',
+            );
+          }
+          _updatePage(
+            bookId,
+            p.id,
+            (cur) => cur.copyWith(
+              moderatedText: p.text,
+              moderationToken: check.moderationToken,
+              clearNote: true,
+            ),
+          );
         }
-      });
+      }
+      book = byId(bookId);
+      if (book == null) return (null, 'Book not found.');
     }
-    return next;
+
+    if (nextIsLocal) {
+      final page = StoryPage(
+        id: _nid('page'),
+        authorChildId: next,
+        pageNumber: _nextPageNumber(book),
+        characterIds: book.mainPages.isEmpty
+            ? const []
+            : book.mainPages.last.characterIds,
+      );
+      if (_syncable(bookId)) {
+        final turnOk = await _enqueue(() => _repo.setTurn(bookId, next));
+        if (!turnOk) return (null, _saveFailMsg);
+      }
+      _update(
+        bookId,
+        (b) => b.copyWith(currentTurnChildId: next, pages: [...b.pages, page]),
+      );
+      if (_syncable(bookId)) {
+        _recordPendingDraft(bookId, page);
+        _enqueue(() async {
+          await _syncPageNow(bookId, page.id);
+          for (final cid in page.characterIds) {
+            await _repo.setPageCharacter(page.id, cid, present: true);
+          }
+        });
+      }
+      final fromName = book.authorById(fromChildId)?.nickname ?? 'Author';
+      final toName = book.authorById(next)?.nickname ?? 'Friend';
+      _logEvent(
+        bookId: bookId,
+        type: BookEventType.turnPassed,
+        actorChildId: fromChildId,
+        summary: '$fromName passed the turn to $toName',
+      );
+      return (next, null);
+    }
+
+    // Cross-family friend on another device: confirm the server handoff BEFORE
+    // mutating local state or reporting success to the child.
+    if (_syncable(bookId)) {
+      final ok = await _enqueue(
+        () => _repo.passTurnRemote(bookId: bookId, fromChildId: fromChildId),
+      );
+      if (!ok) return (null, _saveFailMsg);
+    }
+    _update(bookId, (b) => b.copyWith(currentTurnChildId: next));
+    return (next, null);
+  }
+
+  /// Creates an expiring 72h invite code for a parent's own book.
+  Future<Map<String, dynamic>> createBookInvite({
+    required String bookId,
+    required String inviterChildId,
+  }) => _repo.createInvite(bookId: bookId, inviterChildId: inviterChildId);
+
+  /// Looks up a friend's invite code so the receiving parent can review it first.
+  Future<Map<String, dynamic>> lookupBookInvite(String code) =>
+      _repo.lookupInvite(code);
+
+  /// Accepts a friend's invite code for one of this parent's children and reloads the library.
+  Future<void> acceptBookInvite({
+    required String code,
+    required String acceptingChildId,
+  }) async {
+    await _repo.acceptInviteByCode(
+      code: code,
+      acceptingChildId: acceptingChildId,
+    );
+    await refresh();
+  }
+
+  /// Revokes a co-author's access to [bookId].
+  ///
+  /// Callable by the book owner's parent (removes the co-author, revokes open
+  /// invites, and returns the book to solo mode) or by the invited co-author's
+  /// parent ([leavingSharedBook] = true, which removes the book from this
+  /// family's library).
+  Future<void> removeBookCoauthor({
+    required String bookId,
+    required String coauthorChildId,
+    bool leavingSharedBook = false,
+  }) async {
+    final existing = byId(bookId);
+    if (existing == null) return;
+
+    var leftBook = leavingSharedBook;
+    if (_syncable(bookId)) {
+      final res = await _repo.removeBookCoauthor(
+        bookId: bookId,
+        coauthorChildId: coauthorChildId,
+      );
+      if (res['left_book'] == true) {
+        leftBook = true;
+      }
+    }
+
+    if (leftBook) {
+      _clearPendingDraftsForBook(bookId);
+      state = state.where((b) => b.id != bookId).toList();
+      _save();
+      if (_syncable(bookId)) {
+        await refresh();
+      }
+      return;
+    }
+
+    final coauthorName =
+        existing.authorById(coauthorChildId)?.nickname ?? 'Co-author';
+    final remainingAuthors = existing.authors
+        .where((a) => a.childId != coauthorChildId)
+        .toList();
+    final ownerId =
+        existing.ownerAuthor?.childId ?? remainingAuthors.firstOrNull?.childId;
+
+    _update(bookId, (b) {
+      final updatedPages = ownerId == null
+          ? b.pages
+          : [
+              for (final p in b.pages)
+                p.authorChildId == coauthorChildId
+                    ? p.copyWith(authorChildId: ownerId)
+                    : p,
+            ];
+      final updatedChars = ownerId == null
+          ? b.characters
+          : [
+              for (final c in b.characters)
+                c.createdByChildId == coauthorChildId
+                    ? c.copyWith(createdByChildId: ownerId)
+                    : c,
+            ];
+      return b.copyWith(
+        authors: remainingAuthors,
+        turnMode: remainingAuthors.length < 2 ? TurnMode.solo : b.turnMode,
+        currentTurnChildId: ownerId ?? b.currentTurnChildId,
+        pages: updatedPages,
+        characters: updatedChars,
+      );
+    });
+
+    if (_syncable(bookId)) {
+      await refresh();
+    } else {
+      _logEvent(
+        bookId: bookId,
+        actorChildId: ownerId,
+        type: BookEventType.coauthorRemoved,
+        summary: '$coauthorName was removed as co-author',
+      );
+    }
+  }
+
+  /// Cancels any open pending invite codes for [bookId].
+  Future<int> revokeBookInvites(String bookId) async {
+    if (!_syncable(bookId)) return 0;
+    return _repo.revokeBookInvites(bookId);
   }
 }
 

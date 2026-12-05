@@ -1,8 +1,8 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_animate/flutter_animate.dart';
-import 'package:storypals/app/theme.dart';
-import 'package:storypals/data/models/book_models.dart';
-import 'package:storypals/ui/components.dart';
+import 'package:bookfort/app/theme.dart';
+import 'package:bookfort/data/models/book_models.dart';
+import 'package:bookfort/ui/components.dart';
 
 /// Square 8×8" page art with three states: painted, painting, and
 /// "sketch" (not painted yet / offline).

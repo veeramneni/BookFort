@@ -1,11 +1,11 @@
 {
-    "name": "storypals",
-    "short_name": "storypals",
+    "name": "BookFort",
+    "short_name": "BookFort",
     "start_url": ".",
     "display": "standalone",
     "background_color": "#0175C2",
     "theme_color": "#0175C2",
-    "description": "StoryPals: kids co-author illustrated books",
+    "description": "BookFort: kids write and illustrate their own picture books",
     "orientation": "portrait-primary",
     "prefer_related_applications": false,
     "icons": [

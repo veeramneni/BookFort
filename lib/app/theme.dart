@@ -1,6 +1,6 @@
 import 'package:flutter/material.dart';
 
-/// StoryPals brand palette: warm "paper" surfaces with bright, friendly accents.
+/// BookFort brand palette: warm "paper" surfaces with bright, friendly accents.
 abstract final class SpColors {
   static const ink = Color(0xFF2B2350);
   static const inkSoft = Color(0xFF6E6890);
@@ -148,6 +148,7 @@ abstract final class SpTheme {
       inputDecorationTheme: InputDecorationTheme(
         filled: true,
         fillColor: Colors.white,
+        errorMaxLines: 6,
         contentPadding: const EdgeInsets.symmetric(
           horizontal: 18,
           vertical: 16,

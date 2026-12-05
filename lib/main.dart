@@ -2,11 +2,11 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
-import 'package:storypals/app/router.dart';
-import 'package:storypals/app/theme.dart';
-import 'package:storypals/core/env.dart';
-import 'package:storypals/core/feature_flags.dart';
-import 'package:storypals/core/local_store.dart';
+import 'package:bookfort/app/router.dart';
+import 'package:bookfort/app/theme.dart';
+import 'package:bookfort/core/env.dart';
+import 'package:bookfort/core/feature_flags.dart';
+import 'package:bookfort/core/local_store.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -20,13 +20,13 @@ Future<void> main() async {
   runApp(
     ProviderScope(
       overrides: [sharedPrefsProvider.overrideWithValue(prefs)],
-      child: const StoryPalsApp(),
+      child: const BookFortApp(),
     ),
   );
 }
 
-class StoryPalsApp extends ConsumerWidget {
-  const StoryPalsApp({super.key});
+class BookFortApp extends ConsumerWidget {
+  const BookFortApp({super.key});
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -34,7 +34,7 @@ class StoryPalsApp extends ConsumerWidget {
 
     if (!AppEnv.isConfigured && !kBypassAuthAndConsent) {
       return MaterialApp(
-        title: 'StoryPals',
+        title: 'BookFort',
         debugShowCheckedModeBanner: false,
         theme: theme,
         home: const _MissingEnvScreen(),
@@ -43,7 +43,7 @@ class StoryPalsApp extends ConsumerWidget {
 
     final router = ref.watch(appRouterProvider);
     return MaterialApp.router(
-      title: 'StoryPals',
+      title: 'BookFort',
       debugShowCheckedModeBanner: false,
       theme: theme,
       routerConfig: router,
@@ -63,7 +63,7 @@ class _MissingEnvScreen extends StatelessWidget {
           child: const Padding(
             padding: EdgeInsets.all(24),
             child: Text(
-              'StoryPals needs Supabase environment variables.\n\n'
+              'BookFort needs Supabase environment variables.\n\n'
               'Run with:\n'
               'flutter run --dart-define-from-file=.env\n\n'
               'Or for the offline demo:\n'

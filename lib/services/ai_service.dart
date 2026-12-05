@@ -4,11 +4,11 @@ import 'dart:math';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
-import 'package:storypals/app/age_band_config.dart';
-import 'package:storypals/core/env.dart';
-import 'package:storypals/core/feature_flags.dart';
-import 'package:storypals/core/pii_tokenizer.dart';
-import 'package:storypals/data/models/book_models.dart';
+import 'package:bookfort/app/age_band_config.dart';
+import 'package:bookfort/core/env.dart';
+import 'package:bookfort/core/feature_flags.dart';
+import 'package:bookfort/core/pii_tokenizer.dart';
+import 'package:bookfort/data/models/book_models.dart';
 
 class ModerationResult {
   const ModerationResult({
@@ -270,6 +270,80 @@ class AiService {
     return _local.coach(ageBand: ageBand, pageText: pageText);
   }
 
+  /// Opt-in spelling & grammar polish. Returns small, kid-approved span fixes
+  /// without ever rewriting the story or adding new plot.
+  Future<PolishResult> polishPage({
+    required AgeBand ageBand,
+    required String pageText,
+    String? bookId,
+    List<String> nicknames = const [],
+    List<String> characterNames = const [],
+  }) async {
+    final trimmed = pageText.trim();
+    if (trimmed.isEmpty) {
+      return const PolishResult(fixes: []);
+    }
+
+    final modCheck = await moderate(
+      trimmed,
+      ageBand,
+      bookId: bookId,
+      subjectType: 'helper',
+      nicknames: nicknames,
+    );
+    if (!modCheck.allowed) {
+      return PolishResult(
+        fixes: const [],
+        error:
+            modCheck.reason ??
+            'Let\'s make sure this page is story-safe first!',
+      );
+    }
+
+    final scrub = PiiTokenizer(nicknames);
+    final scrubbed = scrub.scrubNicknames(pageText);
+    final data = (bookId != null && !_uuidRe.hasMatch(bookId))
+        ? null
+        : await _invoke('story-helper', {
+            'mode': 'polish',
+            'book_id': ?bookId,
+            'age_band': ageBand.code,
+            'page_text': scrubbed,
+            'character_names': [
+              for (final n in characterNames) scrub.scrubNicknames(n),
+            ],
+            'moderation_token': ?modCheck.moderationToken,
+          });
+
+    if (data != null && data['error'] == null && data['fixes'] is List) {
+      final fixes = <TextFixSuggestion>[];
+      for (final raw in (data['fixes'] as List)) {
+        if (raw is! Map) continue;
+        final orig = scrub.restoreNicknames('${raw['original'] ?? ''}').trim();
+        final repl =
+            scrub.restoreNicknames('${raw['replacement'] ?? ''}').trim();
+        final reason = '${raw['reason'] ?? 'Helpful polish'}'.trim();
+        if (orig.isNotEmpty && repl.isNotEmpty && orig != repl) {
+          final span = TextFixSuggestion.findWholeWordSpan(pageText, orig);
+          if (span != null) {
+            fixes.add(
+              TextFixSuggestion(
+                original: orig,
+                replacement: repl,
+                reason: reason,
+                start: span.$1,
+                end: span.$2,
+              ),
+            );
+          }
+        }
+      }
+      return PolishResult(fixes: fixes);
+    }
+
+    return PolishResult(fixes: _local.polish(pageText));
+  }
+
   /// Runs instant on-device PII & safety checks, then server moderation when live.
   /// Fails closed if the server moderation call fails or returns an error.
   Future<ModerationResult> moderate(
@@ -368,8 +442,11 @@ class AiService {
       'text_hash': ?hash,
     }, timeout: const Duration(seconds: 120));
     if (data == null || data['error'] != null) {
-      if (_liveEnabled && data?['error'] != null) {
-        throw StateError(data!['error'] as String);
+      if (_liveFor(bookId)) {
+        throw StateError(
+          (data?['error'] as String?) ??
+              'Character painting timed out. Please try again!',
+        );
       }
       await Future<void>.delayed(const Duration(milliseconds: 600));
       return CharacterResult(
@@ -380,6 +457,9 @@ class AiService {
     }
     final imagePath = data['image_path'] as String?;
     final imageUrl = data['image_url'] as String?;
+    if (_liveFor(bookId) && (imagePath == null || imagePath.isEmpty)) {
+      throw StateError('No new character artwork was returned. Please try again!');
+    }
     if (imagePath != null && imageUrl != null && imageUrl.isNotEmpty) {
       _signedUrlCache[imagePath] = imageUrl;
     }
@@ -397,6 +477,8 @@ class AiService {
     required StoryPage page,
     String? moderationToken,
     String? textHash,
+    String? artNote,
+    String? referencePageImagePath,
   }) async {
     final nicknames = book.authors.map((a) => a.nickname).toList();
     final scrub = PiiTokenizer(nicknames);
@@ -406,11 +488,18 @@ class AiService {
         ? book.characters
         : book.characters.where((c) => page.characterIds.contains(c.id));
 
-    // Ensure previous page and character descriptions also pass privacy/safety checks.
+    // Ensure previous page, art direction, and character descriptions also pass privacy/safety checks.
     if (previous.trim().isNotEmpty) {
       final prevCheck = _local.moderate(previous);
       if (!prevCheck.allowed) {
         throw StateError(prevCheck.reason!);
+      }
+    }
+    final cleanNote = artNote?.trim() ?? '';
+    if (cleanNote.isNotEmpty) {
+      final noteCheck = _local.moderate(cleanNote);
+      if (!noteCheck.allowed) {
+        throw StateError(noteCheck.reason!);
       }
     }
     for (final c in present) {
@@ -428,6 +517,9 @@ class AiService {
       'age_band': book.ageBand.code,
       'page_text': scrub.scrubNicknames(page.text),
       'previous_text': scrub.scrubNicknames(previous),
+      if (cleanNote.isNotEmpty) 'art_note': scrub.scrubNicknames(cleanNote),
+      if (isBookScopedPath(book.id, referencePageImagePath, folder: 'pages'))
+        'reference_page_image_path': referencePageImagePath,
       'moderation_token': ?token,
       'text_hash': ?textHash,
       'characters': [
@@ -445,17 +537,25 @@ class AiService {
       ],
     }, timeout: const Duration(seconds: 120));
     if (data == null || data['error'] != null) {
-      if (_liveEnabled && data?['error'] != null) {
-        throw StateError(data!['error'] as String);
+      if (_liveFor(book.id)) {
+        throw StateError(
+          (data?['error'] as String?) ??
+              'Painting timed out—your previous picture is safe. Tap Repaint to try again!',
+        );
       }
       await Future<void>.delayed(const Duration(milliseconds: 700));
-      return IllustrationResult(
-        scene: scrub.scrubNicknames(page.text),
-        imagePath: page.imagePath,
-      );
+      return IllustrationResult(scene: scrub.scrubNicknames(page.text));
     }
     final imagePath = data['image_path'] as String?;
     final imageUrl = data['image_url'] as String?;
+    if (_liveFor(book.id) &&
+        (imagePath == null ||
+            imagePath.isEmpty ||
+            imagePath == page.imagePath)) {
+      throw StateError(
+        'No new illustration was created—your previous picture is safe. Try again!',
+      );
+    }
     if (imagePath != null && imageUrl != null && imageUrl.isNotEmpty) {
       _signedUrlCache[imagePath] = imageUrl;
     }
@@ -526,50 +626,22 @@ class LocalCoach {
   LocalCoach([Random? random]) : _rng = random ?? Random();
   final Random _rng;
 
-  static const _openers = {
-    AgeBand.ages5to7: [
-      'Who is in your story?',
-      'Is it daytime or nighttime?',
-      'Where does your story happen?',
-      'Is your hero happy or worried?',
-    ],
-    AgeBand.ages8to10: [
-      'Where are we when the story begins?',
-      'What does your hero want more than anything?',
-      'What is the very first thing we see?',
-      'What makes today different from every other day?',
-    ],
-    AgeBand.ages11to13: [
-      'What first line would make a reader curious?',
-      'What does your main character want, and what stops them?',
-      'Which sense could you open with: a sound, smell, or sight?',
-    ],
-  };
+  static const _openers = [
+    'Who is in your story?',
+    'Where are we when the story begins?',
+    'What does your hero want most?',
+    'What is the very first thing we see?',
+    'What makes today feel special or surprising?',
+  ];
 
-  static const _middles = {
-    AgeBand.ages5to7: [
-      'What happens next?',
-      'What sound do they hear?',
-      'Who comes to help?',
-      'How do they feel now?',
-      'What surprise pops out?',
-    ],
-    AgeBand.ages8to10: [
-      'What sound or smell is around them right now?',
-      'What problem makes this moment tricky?',
-      'What does your character say out loud?',
-      'What secret detail is hiding nearby?',
-      'How does your character feel, and how do we know?',
-      'What would surprise the reader on the next page?',
-    ],
-    AgeBand.ages11to13: [
-      'What could your character say that shows how they feel?',
-      'What tiny detail would make this scene feel real?',
-      'How could things get harder before they get better?',
-      'What is your character thinking but not saying?',
-      'Could you end this page on a mini cliffhanger?',
-    ],
-  };
+  static const _middles = [
+    'What happens next?',
+    'What sound or smell is around them right now?',
+    'What problem makes this moment tricky?',
+    'What does your character say out loud?',
+    'Who comes to help—or what surprise pops up?',
+    'How does your character feel right now?',
+  ];
 
   static const _wordThemes = <String, List<String>>{
     'night|dark|moon|star|sky': [
@@ -649,8 +721,8 @@ class LocalCoach {
     await Future<void>.delayed(const Duration(milliseconds: 450));
     final text = pageText.toLowerCase();
     final questions = text.trim().isEmpty
-        ? _pick(_openers[ageBand]!, 3)
-        : _pick(_middles[ageBand]!, 3);
+        ? _pick(_openers, 3)
+        : _pick(_middles, 3);
 
     final themed = <String>[];
     for (final entry in _wordThemes.entries) {
@@ -662,6 +734,90 @@ class LocalCoach {
     }.where((w) => !text.contains(w)).take(5).toList();
 
     return HelperSuggestion(questions: questions, wordIdeas: words);
+  }
+
+  static const _commonKidTypos = <String, (String, String)>{
+    'teh': ('the', 'Spelling fix'),
+    'becuase': ('because', 'Spelling fix'),
+    'freind': ('friend', 'Spelling fix'),
+    'freinds': ('friends', 'Spelling fix'),
+    'runned': ('ran', 'Past tense'),
+    'goed': ('went', 'Past tense'),
+    'flied': ('flew', 'Past tense'),
+    'eated': ('ate', 'Past tense'),
+    'dont': ("don't", 'Add apostrophe'),
+    'cant': ("can't", 'Add apostrophe'),
+    'didnt': ("didn't", 'Add apostrophe'),
+    'wasnt': ("wasn't", 'Add apostrophe'),
+  };
+
+  /// Lightweight on-device fallback for offline demo mode.
+  List<TextFixSuggestion> polish(String pageText) {
+    final fixes = <TextFixSuggestion>[];
+    final usedSpans = <(int, int)>[];
+
+    bool overlaps(int s, int e) => usedSpans.any((r) => s < r.$2 && e > r.$1);
+
+    void addFix(int start, int end, String replacement, String reason) {
+      if (fixes.length >= 5) return;
+      if (start < 0 || end > pageText.length || start >= end) return;
+      if (overlaps(start, end)) return;
+      final original = pageText.substring(start, end);
+      if (original == replacement) return;
+      usedSpans.add((start, end));
+      fixes.add(
+        TextFixSuggestion(
+          original: original,
+          replacement: replacement,
+          reason: reason,
+          start: start,
+          end: end,
+        ),
+      );
+    }
+
+    // 1. Standalone lowercase "i"
+    for (final m in RegExp(r'\bi\b').allMatches(pageText)) {
+      addFix(m.start, m.end, 'I', 'Capital "I"');
+      break;
+    }
+
+    // 2. Common typos & irregular past tenses (whole words only, exact offsets)
+    for (final m in RegExp(r'\b[A-Za-z]+\b').allMatches(pageText)) {
+      final word = m.group(0)!;
+      final hit = _commonKidTypos[word.toLowerCase()];
+      if (hit != null) {
+        final isCap = word[0] == word[0].toUpperCase();
+        final repl = isCap
+            ? hit.$1[0].toUpperCase() + hit.$1.substring(1)
+            : hit.$1;
+        addFix(m.start, m.end, repl, hit.$2);
+      }
+    }
+
+    // 3. Lowercase first word of the page
+    final firstWord = RegExp(r'^\s*([a-z]+)').firstMatch(pageText);
+    if (firstWord != null) {
+      final w = firstWord.group(1)!;
+      final wordStart = firstWord.end - w.length;
+      addFix(
+        wordStart,
+        firstWord.end,
+        w[0].toUpperCase() + w.substring(1),
+        'Capital start',
+      );
+    }
+
+    // 4. Missing ending punctuation
+    final trimmed = pageText.trimRight();
+    if (trimmed.isNotEmpty && !RegExp(r'[.!?"]$').hasMatch(trimmed)) {
+      final lastWord = RegExp(r'\S+$').firstMatch(trimmed);
+      if (lastWord != null) {
+        addFix(lastWord.start, lastWord.end, '${lastWord.group(0)}.', 'Ending period');
+      }
+    }
+
+    return fixes;
   }
 
   static final _unkind = RegExp(

@@ -16,6 +16,7 @@ class LocalStore {
 
   static const _booksKey = 'sp.books.v2';
   static const _childrenKey = 'sp.children.v2';
+  static const _pendingDraftsPrefix = 'sp.pending_page_drafts.v1.';
 
   List<Map<String, dynamic>> readList(String key) {
     final raw = _prefs.getString(key);
@@ -37,6 +38,19 @@ class LocalStore {
   List<Map<String, dynamic>> readChildren() => readList(_childrenKey);
   Future<void> writeChildren(List<Map<String, dynamic>> v) =>
       writeList(_childrenKey, v);
+
+  /// Durable outbox of unacknowledged cloud page edits, scoped per parent ID.
+  List<Map<String, dynamic>> readPendingPageDrafts(String scope) =>
+      readList('$_pendingDraftsPrefix$scope');
+
+  Future<void> writePendingPageDrafts(
+    String scope,
+    List<Map<String, dynamic>> drafts,
+  ) {
+    final key = '$_pendingDraftsPrefix$scope';
+    if (drafts.isEmpty) return _prefs.remove(key);
+    return writeList(key, drafts);
+  }
 
   bool get hasChildren => _prefs.containsKey(_childrenKey);
 }
