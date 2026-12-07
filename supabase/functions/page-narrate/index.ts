@@ -11,7 +11,7 @@ import {
   sha256Hex,
   verifyModerationToken,
 } from '../_shared/moderation.ts';
-import { vertexGenerateSpeech } from '../_shared/vertex.ts';
+import { getVertexTtsModel, vertexGenerateSpeech } from '../_shared/vertex.ts';
 
 const SAMPLE_BOOK_ID = 'sample-moon-dragon';
 const AUDIO_BUCKET = 'book-audio';
@@ -99,7 +99,8 @@ Deno.serve(async (req) => {
 
     // 3. Check private server-side audio cache first. Cache hits skip Vertex TTS
     //    and do not spend the family's narration rate limit.
-    const audioHash = await sha256Hex(`v1:${VOICE_NAME}:${safeText}`);
+    const ttsModel = getVertexTtsModel();
+    const audioHash = await sha256Hex(`v2:${ttsModel}:${VOICE_NAME}:${safeText}`);
     const folder = isSampleBook ? 'sample/audio' : `books/${bookId}/audio`;
     const fileName = !isSampleBook && pageId
       ? `${pageId}-${audioHash.slice(0, 24)}.wav`

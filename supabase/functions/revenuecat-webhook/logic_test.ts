@@ -3,8 +3,17 @@ import test from 'node:test';
 import {
   evaluateIncomingEvent,
   extractEventTimestampMs,
+  isTestStoreEvent,
   resolveStateFromEvent,
 } from './logic.ts';
+
+test('Test Store events are ignored while Apple and Google sandbox events are kept', () => {
+  assert.equal(isTestStoreEvent({ store: 'TEST_STORE' }), true);
+  assert.equal(isTestStoreEvent({ app_id: 'appff935c349f' }), true);
+  assert.equal(isTestStoreEvent({ store: 'APP_STORE', environment: 'SANDBOX' }), false);
+  assert.equal(isTestStoreEvent({ store: 'PLAY_STORE', environment: 'SANDBOX' }), false);
+  assert.equal(isTestStoreEvent({ store: 'PROMOTIONAL' }), false);
+});
 
 test('delayed older EXPIRATION cannot downgrade an account renewed to Plus', () => {
   const nowMs = Date.parse('2026-12-03T20:00:00Z');

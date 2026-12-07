@@ -1,3 +1,5 @@
+import 'package:bookfort/features/book/library_providers.dart';
+import 'package:bookfort/core/sharing_guard.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
@@ -48,20 +50,14 @@ final appRouterProvider = Provider<GoRouter>((ref) {
       return path.startsWith('/family') ? null : '/family';
     },
     routes: [
-      GoRoute(
-        path: '/loading',
-        builder: (_, _) => const AppLoadingScreen(),
-      ),
+      GoRoute(path: '/loading', builder: (_, _) => const AppLoadingScreen()),
       GoRoute(path: '/sign-in', builder: (_, _) => const SignInScreen()),
       GoRoute(path: '/consent', builder: (_, _) => const ConsentScreen()),
       GoRoute(
         path: '/family',
         builder: (_, _) => const FamilyHubScreen(),
         routes: [
-          GoRoute(
-            path: 'settings',
-            builder: (_, _) => const SettingsScreen(),
-          ),
+          GoRoute(path: 'settings', builder: (_, _) => const SettingsScreen()),
         ],
       ),
       GoRoute(
@@ -74,13 +70,17 @@ final appRouterProvider = Provider<GoRouter>((ref) {
           ),
           GoRoute(
             path: 'book/:id/characters',
-            builder: (_, state) =>
-                CharacterStudioScreen(bookId: state.pathParameters['id']!),
+            builder: (_, state) => _WritingRoute(
+              bookId: state.pathParameters['id']!,
+              child: CharacterStudioScreen(bookId: state.pathParameters['id']!),
+            ),
           ),
           GoRoute(
             path: 'book/:id/write',
-            builder: (_, state) =>
-                PageEditorScreen(bookId: state.pathParameters['id']!),
+            builder: (_, state) => _WritingRoute(
+              bookId: state.pathParameters['id']!,
+              child: PageEditorScreen(bookId: state.pathParameters['id']!),
+            ),
           ),
           GoRoute(
             path: 'book/:id/read',
@@ -99,3 +99,16 @@ final appRouterProvider = Provider<GoRouter>((ref) {
 
   return router;
 });
+
+class _WritingRoute extends ConsumerWidget {
+  const _WritingRoute({required this.bookId, required this.child});
+  final String bookId;
+  final Widget child;
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final book = ref.watch(bookProvider(bookId));
+    if (book?.isCollaborative != true) return child;
+    final kid = ref.watch(activeKidProvider);
+    return SharedWritingGuard(key: ValueKey((bookId, kid?.id)), child: child);
+  }
+}

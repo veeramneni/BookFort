@@ -4,7 +4,11 @@ import {
   requireAuthorizedCaller,
 } from '../_shared/auth.ts';
 import { corsHeaders } from '../_shared/cors.ts';
-import { evaluateTextSafety, scrubNicknames } from '../_shared/moderation.ts';
+import {
+  checkModerationCache,
+  evaluateTextSafety,
+  scrubNicknames,
+} from '../_shared/moderation.ts';
 
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -29,17 +33,30 @@ Deno.serve(async (req) => {
       requireBookAccess: Boolean(bookId),
     });
 
-    await enforceRateLimit(caller.admin, caller.userId, 'moderate-text');
-
-    const verdict = await evaluateTextSafety({
+    // Check cross-isolate moderation cache before consuming rate-limit quota
+    // so duplicate calls for the exact same text return immediately without
+    // calling Vertex AI or tripping per-minute limits.
+    let verdict = await checkModerationCache({
       text,
       ageBand,
       userId: caller.userId,
       nicknames: caller.nicknames,
       admin: caller.admin,
-      subjectType,
-      subjectId,
     });
+
+    if (!verdict) {
+      await enforceRateLimit(caller.admin, caller.userId, 'moderate-text');
+
+      verdict = await evaluateTextSafety({
+        text,
+        ageBand,
+        userId: caller.userId,
+        nicknames: caller.nicknames,
+        admin: caller.admin,
+        subjectType,
+        subjectId,
+      });
+    }
 
     // If moderating a persisted page row, record the server-verified status only if the
     // exact text and version still match atomically at update time so a concurrent edit

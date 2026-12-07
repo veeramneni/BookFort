@@ -5,15 +5,15 @@ import 'dart:typed_data';
 import 'package:googleapis_auth/auth_io.dart';
 
 /// Price assumption for cost logging only. Verify against current Vertex pricing.
-const double kUsdPerImage = 0.039;
+const double kUsdPerImage = 0.034;
 
 class VertexConfig {
   VertexConfig({
     required this.keyPath,
     required this.projectId,
     this.location = 'global',
-    this.textModel = 'gemini-3.5-flash',
-    this.imageModel = 'gemini-3.1-flash-image',
+    this.textModel = 'gemini-3.8-flash',
+    this.imageModel = 'gemini-nano-banana-3',
   });
 
   final String keyPath;
@@ -37,9 +37,9 @@ class VertexConfig {
       keyPath: keyPath,
       projectId: env['GCP_PROJECT'] ?? keyJson['project_id'] as String,
       location: location ?? env['VERTEX_LOCATION'] ?? 'global',
-      textModel: textModel ?? env['VERTEX_TEXT_MODEL'] ?? 'gemini-3.5-flash',
+      textModel: textModel ?? env['VERTEX_TEXT_MODEL'] ?? 'gemini-3.8-flash',
       imageModel:
-          imageModel ?? env['VERTEX_IMAGE_MODEL'] ?? 'gemini-3.1-flash-image',
+          imageModel ?? env['VERTEX_IMAGE_MODEL'] ?? 'gemini-nano-banana-3',
     );
   }
 }
@@ -95,10 +95,13 @@ class VertexClient {
     }
 
     final candidates = [
+      ('global', 'gemini-3.8-flash'),
       ('global', 'gemini-3.5-flash'),
       ('us-central1', 'gemini-3.5-flash'),
       ('global', 'gemini-3-flash-preview'),
       ('global', 'gemini-3.1-pro-preview'),
+      ('global', 'gemini-nano-banana-3'),
+      ('global', 'gemini-nano-banana-2.1'),
       ('global', 'gemini-3.1-flash-image'),
       ('us-central1', 'gemini-3.1-flash-image'),
       ('global', 'gemini-3.1-flash-image-preview'),
@@ -249,8 +252,9 @@ class VertexClient {
         },
       ],
       'generationConfig': {
-        'responseModalities': ['TEXT', 'IMAGE'],
+        'responseModalities': ['IMAGE'],
         'imageConfig': {'aspectRatio': aspectRatio},
+        'thinkingConfig': {'thinkingLevel': 'MINIMAL'},
       },
     };
     final parts = _parts(await _post(config.imageModel, body));

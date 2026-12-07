@@ -45,6 +45,12 @@ class PiiTokenizer {
     caseSensitive: false,
   );
 
+  /// Best-effort contact redaction for safety reports, including pasted text.
+  static String redactContacts(String text) => text
+      .replaceAll(_emailRegex, '[email]')
+      .replaceAll(_streetAddressRegex, '[address]')
+      .replaceAll(RegExp(r'\+?\d(?:[\s().-]*\d){6,14}\b'), '[phone]');
+
   /// Returns a list of kid-friendly warnings if text appears to contain PII.
   static List<String> detectPersonalInfo(String text) {
     final findings = <String>[];

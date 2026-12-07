@@ -1,7 +1,15 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     // The Flutter Gradle Plugin must be applied after the Android and Kotlin Gradle plugins.
     id("dev.flutter.flutter-gradle-plugin")
+}
+
+val uploadKeyPropertiesFile = rootProject.file("key.properties")
+val uploadKeyProperties = Properties()
+if (uploadKeyPropertiesFile.isFile) {
+    uploadKeyPropertiesFile.inputStream().use(uploadKeyProperties::load)
 }
 
 android {
@@ -15,7 +23,6 @@ android {
     }
 
     defaultConfig {
-        // TODO: Specify your own unique Application ID (https://developer.android.com/studio/build/application-id.html).
         applicationId = "app.bookfort"
         // You can update the following values to match your application needs.
         // For more information, see: https://flutter.dev/to/review-gradle-config.
@@ -29,11 +36,20 @@ android {
         versionName = flutter.versionName
     }
 
+    if (uploadKeyPropertiesFile.isFile) {
+        signingConfigs {
+            create("release") {
+                storeFile = rootProject.file(uploadKeyProperties.getProperty("storeFile"))
+                storePassword = uploadKeyProperties.getProperty("storePassword")
+                keyAlias = uploadKeyProperties.getProperty("keyAlias")
+                keyPassword = uploadKeyProperties.getProperty("keyPassword")
+            }
+        }
+    }
+
     buildTypes {
         release {
-            // TODO: Add your own signing config for the release build.
-            // Signing with the debug keys for now, so `flutter run --release` works.
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = signingConfigs.findByName("release")
         }
     }
 }
@@ -47,3 +63,16 @@ kotlin {
 flutter {
     source = "../.."
 }
+
+// Use the same encoded arguments as Flutter, even for direct Gradle builds.
+val checkBookFortRelease by tasks.registering(Exec::class) {
+    val sdk = Properties().apply {
+        rootProject.file("local.properties").inputStream().use { load(it) }
+    }.getProperty("flutter.sdk")
+    val dart = if (System.getProperty("os.name").startsWith("Windows")) "dart.exe" else "dart"
+    commandLine("$sdk/bin/cache/dart-sdk/bin/$dart", rootProject.file("../scripts/check_release.dart"))
+    environment("DART_DEFINES", providers.gradleProperty("dart-defines").orNull.orEmpty())
+}
+
+tasks.matching { it.name == "preReleaseBuild" || it.name == "compileFlutterBuildRelease" }
+    .configureEach { dependsOn(checkBookFortRelease) }

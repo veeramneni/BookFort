@@ -32,6 +32,9 @@ class AppEnv {
 abstract final class AppLinks {
   static final termsOfService = Uri.parse('https://bookfort.app/terms');
   static final privacyPolicy = Uri.parse('https://bookfort.app/privacy');
+  static final accountDeletion = privacyPolicy.replace(
+    fragment: 'your-choices',
+  );
   static final appleManageSubscriptions = Uri.parse(
     'https://apps.apple.com/account/subscriptions',
   );

@@ -14,6 +14,7 @@ import 'package:bookfort/features/book/library_providers.dart';
 import 'package:bookfort/features/family/family_providers.dart';
 import 'package:bookfort/ui/book_cover.dart';
 import 'package:bookfort/ui/components.dart';
+import 'package:bookfort/ui/privacy_policy_screen.dart';
 
 class KidHomeScreen extends ConsumerStatefulWidget {
   const KidHomeScreen({super.key});
@@ -285,6 +286,13 @@ class _KidHomeScreenState extends ConsumerState<KidHomeScreen>
                         _ShelfBookCard(book: books[index]),
                   );
                 },
+              ),
+              Center(
+                child: TextButton.icon(
+                  onPressed: () => openPrivacyPolicy(context),
+                  icon: const Icon(Icons.privacy_tip_outlined, size: 18),
+                  label: const Text('Privacy Policy'),
+                ),
               ),
             ],
           ),

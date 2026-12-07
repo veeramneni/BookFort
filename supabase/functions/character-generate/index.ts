@@ -123,7 +123,12 @@ Deno.serve(async (req) => {
     const img = await vertexGenerateImage({ prompt: imagePrompt });
 
     const fileId = characterId ?? crypto.randomUUID();
-    const path = `books/${bookId}/characters/${fileId}-${Date.now()}.png`;
+    const ext = img.mimeType === 'image/jpeg'
+      ? 'jpg'
+      : img.mimeType === 'image/webp'
+      ? 'webp'
+      : 'png';
+    const path = `books/${bookId}/characters/${fileId}-${Date.now()}.${ext}`;
     const { error: uploadErr } = await caller.admin.storage
       .from('book-images')
       .upload(path, img.bytes, {

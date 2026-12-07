@@ -14,6 +14,7 @@ class BookCover extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final style = book.artStyle;
+    final artwork = book.coverArtwork;
     final radius = BorderRadius.only(
       topLeft: const Radius.circular(6),
       bottomLeft: const Radius.circular(6),
@@ -33,8 +34,8 @@ class BookCover extends StatelessWidget {
               fit: StackFit.expand,
               children: [
                 SpImage(
-                  book.coverImageRef,
-                  imagePath: book.coverImagePath,
+                  artwork?.imageRef,
+                  imagePath: artwork?.imagePath,
                   bookId: book.id,
                   fallback: _ArtFallback(style: style, title: book.title),
                 ),

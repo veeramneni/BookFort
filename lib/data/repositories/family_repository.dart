@@ -38,6 +38,29 @@ class FamilyRepository {
     return ParentProfile.fromJson(inserted);
   }
 
+  /// Best-effort update of coarse operational app metadata on `public.parents`.
+  /// Never stores device IDs, device names, or hardware fingerprints.
+  Future<void> recordAppCheckIn({
+    required String parentId,
+    required String appVersion,
+    required String platform,
+    required String osMajor,
+  }) async {
+    try {
+      await _client
+          .from('parents')
+          .update({
+            'last_app_version': appVersion,
+            'last_platform': platform,
+            'last_os_major': osMajor,
+            'last_seen_at': DateTime.now().toUtc().toIso8601String(),
+          })
+          .eq('id', parentId);
+    } catch (_) {
+      // Non-critical telemetry; ignore offline or pre-migration errors.
+    }
+  }
+
   /// Refreshes parental consent status from server-owned records.
   /// Clients cannot set `consent_status = 'verified'` directly; verification
   /// is derived on the server from verified `consent_records`.

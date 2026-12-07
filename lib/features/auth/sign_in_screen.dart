@@ -10,6 +10,7 @@ import 'package:bookfort/features/auth/sample_book_preview_sheet.dart';
 import 'package:bookfort/services/auth_service.dart';
 import 'package:bookfort/ui/avatar_picker.dart';
 import 'package:bookfort/ui/components.dart';
+import 'package:bookfort/ui/privacy_policy_screen.dart';
 
 enum OnboardingStep { welcome, kidSetup, signIn }
 
@@ -314,6 +315,10 @@ class _SignInScreenState extends ConsumerState<SignInScreen> {
         TextButton(
           onPressed: _goToReturningSignIn,
           child: const Text('I already have a family account'),
+        ),
+        TextButton(
+          onPressed: () => openPrivacyPolicy(context),
+          child: const Text('Privacy Policy'),
         ),
       ],
     );

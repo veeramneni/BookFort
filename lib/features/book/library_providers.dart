@@ -12,10 +12,19 @@ import 'package:bookfort/data/models/child_profile.dart';
 import 'package:bookfort/data/sample_library.dart';
 import 'package:bookfort/features/family/family_providers.dart';
 import 'package:bookfort/services/ai_service.dart';
+import 'package:bookfort/services/app_config_service.dart';
 
 String _id(String prefix) => '$prefix-${DateTime.now().microsecondsSinceEpoch}';
 
 const _uuid = Uuid();
+
+class _PermanentPageLimitException implements Exception {
+  const _PermanentPageLimitException(this.message);
+  final String message;
+
+  @override
+  String toString() => message;
+}
 
 /// Non-null when the last cloud save failed (shown as a banner with Retry).
 class SyncErrorNotifier extends Notifier<String?> {
@@ -134,6 +143,11 @@ class LibraryNotifier extends Notifier<List<Book>> {
   final Map<String, String> _dirtyPages = {};
   /// Durable copy of unacknowledged cloud page edits mirrored to [LocalStore].
   final Map<String, _PendingPageDraft> _pendingDrafts = {};
+  /// Pages with user-written text that the server permanently rejected due to a
+  /// book page cap (`pageId -> bookId`). Kept out of `_dirtyPages` so they don't
+  /// loop in the retry queue, while protected from `refresh()` so the author's
+  /// words are never silently deleted.
+  final Map<String, String> _localOnlyRejectedPages = {};
   /// Monotonic counter incremented on every local page edit. Tracks the latest
   /// local revision epoch per page (`pageId -> (bookId, epoch)`) so even if a
   /// newer save finishes *and* clears `_dirtyPages` while a slow `refresh()` is
@@ -141,6 +155,7 @@ class LibraryNotifier extends Notifier<List<Book>> {
   int _mutationEpoch = 0;
   final Map<String, (String bookId, int epoch)> _pageEpochs = {};
   final Map<String, Future<String?>> _inFlightPublish = {};
+  final Map<String, Future<({Book? book, String? error})>> _inFlightVerify = {};
   Future<void> _tail = Future.value();
 
   String _nid(String prefix) => _remote ? _uuid.v4() : _id(prefix);
@@ -174,7 +189,9 @@ class LibraryNotifier extends Notifier<List<Book>> {
       } catch (e) {
         debugPrint('BookFort sync error: $e');
         if (ref.mounted) {
-          ref.read(syncErrorProvider.notifier).set(_saveFailMsg);
+          ref.read(syncErrorProvider.notifier).set(
+            e is _PermanentPageLimitException ? e.message : _saveFailMsg,
+          );
         }
         done.complete(false);
       }
@@ -188,6 +205,7 @@ class LibraryNotifier extends Notifier<List<Book>> {
   void _loadPersistedDrafts() {
     _dirtyPages.clear();
     _pendingDrafts.clear();
+    _localOnlyRejectedPages.clear();
     for (final raw in _store.readPendingPageDrafts(_draftScope())) {
       final draft = _PendingPageDraft.fromJson(raw);
       if (draft != null) {
@@ -222,6 +240,7 @@ class LibraryNotifier extends Notifier<List<Book>> {
   }
 
   void _clearPendingDraftsForBook(String bookId) {
+    _localOnlyRejectedPages.removeWhere((_, bId) => bId == bookId);
     final toRemove = <String>[
       for (final entry in _dirtyPages.entries)
         if (entry.value == bookId) entry.key,
@@ -236,6 +255,17 @@ class LibraryNotifier extends Notifier<List<Book>> {
     _persistPendingDrafts();
   }
 
+  static String? _extractPageLimitError(Object e) {
+    final msg = e.toString();
+    if (!msg.contains('Maximum page limit')) return null;
+    final match = RegExp(
+      r'Maximum page limit \([^)]+\) reached for this book',
+    ).firstMatch(msg);
+    return match != null
+        ? '${match.group(0)}.'
+        : 'Maximum page limit reached for this book.';
+  }
+
   Future<void> _syncPageNow(String bookId, String pageId) async {
     final book = byId(bookId);
     final inMemoryPage = book?.pages.where((p) => p.id == pageId).firstOrNull;
@@ -245,11 +275,64 @@ class LibraryNotifier extends Notifier<List<Book>> {
     final idx = book?.pages.indexWhere((p) => p.id == pageId) ?? -1;
     final snapshotText = page.text;
     final pageNum = page.pageNumber ?? (idx >= 0 ? idx + 1 : 1);
-    await _repo.savePage(
-      bookId: bookId,
-      page: page,
-      pageNumber: pageNum,
-    );
+    try {
+      await _repo.savePage(
+        bookId: bookId,
+        page: page,
+        pageNumber: pageNum,
+      );
+    } catch (e) {
+      final limitErr = _extractPageLimitError(e);
+      if (limitErr != null) {
+        // Permanent server page-cap rejection: stop retrying in the outbox so
+        // it cannot loop forever, but NEVER silently delete a page that has
+        // written text or artwork.
+        _clearPendingDraft(pageId);
+        final latest = byId(
+          bookId,
+        )?.pages.where((p) => p.id == pageId).firstOrNull;
+        final hasContent =
+            snapshotText.trim().isNotEmpty ||
+            (latest?.hasText ?? false) ||
+            (latest?.hasImage ?? false) ||
+            page.hasImage;
+        if (!hasContent) {
+          _pageEpochs.remove(pageId);
+          _localOnlyRejectedPages.remove(pageId);
+          _update(
+            bookId,
+            (b) => b.copyWith(
+              pages: b.pages.where((p) => p.id != pageId).toList(),
+            ),
+          );
+          if (ref.mounted) {
+            unawaited(ref.read(appConfigProvider.notifier).refresh());
+          }
+          return;
+        }
+
+        // Preserve the draft page and its text in local state (even if it came
+        // only from the persisted outbox) and surface a clear notice so the
+        // author can copy or move their words.
+        _localOnlyRejectedPages[pageId] = bookId;
+        final preservedPage = (latest ?? page).copyWith(
+          note:
+              '$limitErr Your words are still here — copy or move them to another page.',
+        );
+        _update(bookId, (b) {
+          final exists = b.pages.any((p) => p.id == pageId);
+          final updatedPages = exists
+              ? [for (final p in b.pages) p.id == pageId ? preservedPage : p]
+              : [...b.pages, preservedPage];
+          return b.copyWith(pages: updatedPages);
+        });
+        if (ref.mounted) {
+          unawaited(ref.read(appConfigProvider.notifier).refresh());
+        }
+        throw _PermanentPageLimitException(limitErr);
+      }
+      rethrow;
+    }
     // Only clear dirty flag & persisted draft if the child hasn't typed even newer text while saving.
     final latest = byId(bookId)?.pages.where((p) => p.id == pageId).firstOrNull;
     if (latest == null || latest.text == snapshotText) {
@@ -308,6 +391,7 @@ class LibraryNotifier extends Notifier<List<Book>> {
         }
       }
       await _tail;
+      if (!ref.mounted) return;
 
       // Capture epoch right BEFORE hitting the server. Any local edit (even one
       // that finishes saving before this slow refresh returns) will have a higher
@@ -315,6 +399,7 @@ class LibraryNotifier extends Notifier<List<Book>> {
       final fetchStartEpoch = _mutationEpoch;
 
       final fetched = await _repo.fetchBooks();
+      if (!ref.mounted) return;
       final recentByBook = await _repo.fetchRecentActivity();
       final hydrated = await Future.wait(
         fetched.map((b) async {
@@ -331,9 +416,9 @@ class LibraryNotifier extends Notifier<List<Book>> {
         ),
         ...state.where((b) => b.isSample),
       ];
-      if (_dirtyPages.isEmpty) {
+      if (_dirtyPages.isEmpty && _localOnlyRejectedPages.isEmpty) {
         ref.read(syncErrorProvider.notifier).set(null);
-      } else {
+      } else if (_dirtyPages.isNotEmpty) {
         // Attempt to flush any locally persisted or previously failed page
         // drafts now that remote books are loaded. Failures keep the drafts
         // in state and LocalStore and surface the retry banner.
@@ -364,6 +449,7 @@ class LibraryNotifier extends Notifier<List<Book>> {
   }) {
     final protectedPageIds = <String, String>{
       ..._dirtyPages,
+      ..._localOnlyRejectedPages,
       for (final entry in _pageEpochs.entries)
         if (entry.value.$2 > fetchStartEpoch) entry.key: entry.value.$1,
     };
@@ -835,13 +921,68 @@ class LibraryNotifier extends Notifier<List<Book>> {
     return true;
   }
 
+  String _verificationFingerprint(Book book) {
+    final buf = StringBuffer()
+      ..write(book.ageBand.code)
+      ..write('\u0000')
+      ..write(book.title)
+      ..write('\u0000')
+      ..write(book.storyIdea);
+    for (final ch in book.characters) {
+      buf
+        ..write('\u0000c:')
+        ..write(ch.id)
+        ..write(':')
+        ..write(ch.moderationInput);
+    }
+    for (final p in book.pages) {
+      if (!p.hasText) continue;
+      buf
+        ..write('\u0000p:')
+        ..write(p.id)
+        ..write(':')
+        ..write(p.text);
+    }
+    return buf.toString();
+  }
+
   /// Requires at least one written page and an explicit moderation pass for
   /// the exact text of every page and character before sharing or publishing.
-  Future<String?> verifyBookForSharing(String bookId) async {
+  /// Returns the exact verified [Book] snapshot when approved, or an [error]
+  /// message when blocked or edited mid-check.
+  Future<({Book? book, String? error})> verifyBookSnapshotForSharing(
+    String bookId,
+  ) {
     final book = byId(bookId);
-    if (book == null) return 'Book not found.';
+    if (book == null) {
+      return Future.value((book: null, error: 'Book not found.'));
+    }
+    final fingerprint = _verificationFingerprint(book);
+    final dedupeKey = '$bookId\u0000$fingerprint';
+    final existing = _inFlightVerify[dedupeKey];
+    if (existing != null) return existing;
+
+    final future = _runVerifyBookForSharing(bookId, fingerprint);
+    _inFlightVerify[dedupeKey] = future;
+    return future.whenComplete(() => _inFlightVerify.remove(dedupeKey));
+  }
+
+  /// Requires at least one written page and an explicit moderation pass for
+  /// the exact text of every page and character before sharing or publishing.
+  Future<String?> verifyBookForSharing(String bookId) async =>
+      (await verifyBookSnapshotForSharing(bookId)).error;
+
+  Future<({Book? book, String? error})> _runVerifyBookForSharing(
+    String bookId,
+    String expectedFingerprint,
+  ) async {
+    final book = byId(bookId);
+    if (book == null) return (book: null, error: 'Book not found.');
     if (book.pages.where((p) => p.hasText).isEmpty) {
-      return 'Write at least one page before publishing or sharing your book!';
+      return (
+        book: null,
+        error: 'Write at least one page before publishing or sharing your book!',
+      );
     }
     final nicknames = book.authors.map((a) => a.nickname).toList();
 
@@ -859,8 +1000,11 @@ class LibraryNotifier extends Notifier<List<Book>> {
         nicknames: nicknames,
       );
       if (!metaCheck.allowed) {
-        return metaCheck.reason ??
-            'Please check the book title and story idea.';
+        return (
+          book: null,
+          error:
+              metaCheck.reason ?? 'Please check the book title and story idea.',
+        );
       }
     }
 
@@ -882,12 +1026,20 @@ class LibraryNotifier extends Notifier<List<Book>> {
           ch.id,
           (c) => c.copyWith(note: check.reason, clearModeration: true),
         );
-        return check.reason ??
-            'Character "${ch.name}" needs a quick safety edit before sharing.';
+        return (
+          book: null,
+          error:
+              check.reason ??
+              'Character "${ch.name}" needs a quick safety edit before sharing.',
+        );
       }
       final current = byId(bookId)?.characterById(ch.id);
       if (current == null || current.moderationInput != exactInput) {
-        return 'Character "${ch.name}" was edited during checking. Please try again.';
+        return (
+          book: null,
+          error:
+              'Character "${ch.name}" was edited during checking. Please try again.',
+        );
       }
       _updateCharacter(
         bookId,
@@ -902,7 +1054,7 @@ class LibraryNotifier extends Notifier<List<Book>> {
 
     // 3. Require an explicit pass for every written page's exact current text.
     final latestBook = byId(bookId);
-    if (latestBook == null) return 'Book not found.';
+    if (latestBook == null) return (book: null, error: 'Book not found.');
     for (var i = 0; i < latestBook.pages.length; i++) {
       final page = latestBook.pages[i];
       if (!page.hasText || page.hasVerifiedModeration) continue;
@@ -921,14 +1073,21 @@ class LibraryNotifier extends Notifier<List<Book>> {
           page.id,
           (p) => p.copyWith(note: check.reason, clearModeration: true),
         );
-        return check.reason ??
-            'Page ${i + 1} needs a quick edit before sharing.';
+        return (
+          book: null,
+          error:
+              check.reason ??
+              'Page ${i + 1} needs a quick edit before sharing.',
+        );
       }
       final currentPage = byId(
         bookId,
       )?.pages.where((p) => p.id == page.id).firstOrNull;
       if (currentPage == null || currentPage.text != exactText) {
-        return 'Page ${i + 1} was edited while checking. Please try again.';
+        return (
+          book: null,
+          error: 'Page ${i + 1} was edited while checking. Please try again.',
+        );
       }
       _updatePage(
         bookId,
@@ -941,7 +1100,18 @@ class LibraryNotifier extends Notifier<List<Book>> {
       );
     }
 
-    return null;
+    // Confirm the book content (title, story idea, characters, pages) did not
+    // change while moderation checks were running.
+    final verifiedBook = byId(bookId);
+    if (verifiedBook == null ||
+        _verificationFingerprint(verifiedBook) != expectedFingerprint) {
+      return (
+        book: null,
+        error: 'Book was edited while checking safety. Please try again.',
+      );
+    }
+
+    return (book: verifiedBook, error: null);
   }
 
   Future<String?> verifyAndPublish(String bookId) {
@@ -1231,13 +1401,18 @@ class LibraryNotifier extends Notifier<List<Book>> {
     }
 
     _debounce.remove(pageId)?.cancel();
-    if (_syncable(bookId)) {
+    final isLocalOnlyRejected = _localOnlyRejectedPages.containsKey(pageId);
+    if (_syncable(bookId) && !isLocalOnlyRejected) {
       final ok = await _enqueue(() => _repo.deletePage(pageId));
       if (!ok) {
         return 'Could not delete that page right now. Check your connection and try again.';
       }
     }
+    _localOnlyRejectedPages.remove(pageId);
     _clearPendingDraft(pageId);
+    if (_dirtyPages.isEmpty && _localOnlyRejectedPages.isEmpty && ref.mounted) {
+      ref.read(syncErrorProvider.notifier).set(null);
+    }
     _pageEpochs.remove(pageId);
     _update(bookId, (b) {
       final remaining = b.pages.where((p) => p.id != pageId).toList();
@@ -1267,11 +1442,14 @@ class LibraryNotifier extends Notifier<List<Book>> {
   }
 
   /// Inserts a new main page at 1-based [position] (1..mainPages.length + 1),
-  /// shifting later pages down by 1 atomically on the server and locally.
+  /// or appends after all server main pages when [position] is `null`.
+  /// In cloud mode, confirms server creation via `insert_page_at` BEFORE
+  /// mutating local state so server page-cap rejections (including RLS-hidden
+  /// co-author drafts) never open an unsavable page or pollute the retry queue.
   Future<(StoryPage?, String?)> insertPageAt(
     String bookId,
     String authorId, {
-    required int position,
+    int? position,
   }) async {
     final book = byId(bookId);
     if (book == null) return (null, 'Book not found.');
@@ -1279,26 +1457,32 @@ class LibraryNotifier extends Notifier<List<Book>> {
     if (_remote && book.isSample) return (null, _sampleMsg);
 
     final mainPages = book.mainPages;
-    if (mainPages.length >= kMaxMainPagesPerBook) {
-      return (null, 'This book already has $kMaxMainPagesPerBook pages.');
+    final maxMainPages = book.effectiveMaxMainPages(
+      ref.read(currentAppConfigProvider).maxMainPagesPerBook,
+    );
+    if (maxMainPages != null && mainPages.length >= maxMainPages) {
+      return (null, 'This book already has $maxMainPages pages.');
     }
     if (book.isCollaborative &&
         book.turnMode == TurnMode.takeTurns &&
         book.currentTurnChildId != null &&
         book.currentTurnChildId != authorId) {
-      return (null, 'Wait for your turn before inserting a page.');
+      return (null, 'Wait for your turn before adding a page.');
     }
 
-    final targetPos = position.clamp(1, mainPages.length + 1);
-    final inheritFrom = targetPos > 1
-        ? mainPages[targetPos - 2]
+    final appendToEnd = position == null;
+    final localTargetPos = appendToEnd
+        ? mainPages.length + 1
+        : position.clamp(1, mainPages.length + 1);
+    final inheritFrom = localTargetPos > 1
+        ? mainPages[localTargetPos - 2]
         : (mainPages.isNotEmpty ? mainPages.first : null);
-    final newPage = StoryPage(
-      id: _nid('page'),
-      authorChildId: authorId,
-      pageNumber: targetPos,
-      characterIds: inheritFrom?.characterIds ?? const [],
-    );
+    var assignedPos = appendToEnd
+        ? _nextPageNumber(book)
+        : localTargetPos;
+    final pageId = _nid('page');
+    final inheritedCharIds = inheritFrom?.characterIds ?? const <String>[];
+    var effectiveCharIds = inheritedCharIds;
 
     if (_syncable(bookId)) {
       final flushed = await _flushBookPages(bookId);
@@ -1308,29 +1492,84 @@ class LibraryNotifier extends Notifier<List<Book>> {
           'Could not save your latest words first. Check your connection and try again.',
         );
       }
+      String? limitError;
+      var pageCreatedOnServer = false;
+      final taggedCharIds = <String>[];
       final ok = await _enqueue(() async {
-        await _repo.insertPageAt(
-          bookId: bookId,
-          pageId: newPage.id,
-          authorChildId: authorId,
-          position: targetPos,
-        );
-        for (final cid in newPage.characterIds) {
-          await _repo.setPageCharacter(newPage.id, cid, present: true);
+        try {
+          assignedPos = await _repo.insertPageAt(
+            bookId: bookId,
+            pageId: pageId,
+            authorChildId: authorId,
+            position: appendToEnd ? null : localTargetPos,
+          );
+          pageCreatedOnServer = true;
+        } catch (e) {
+          limitError = _extractPageLimitError(e);
+          rethrow;
+        }
+        // Best-effort character pre-tagging: the page row is already committed
+        // on the server, so a transient/deleted-character tag failure must not
+        // falsely report page creation failure or leave an orphaned server page.
+        for (final cid in inheritedCharIds) {
+          try {
+            await _repo.setPageCharacter(pageId, cid, present: true);
+            taggedCharIds.add(cid);
+          } catch (e) {
+            debugPrint('BookFort page character pre-tag skipped: $e');
+          }
         }
       });
-      if (!ok) {
+      if (!ok && !pageCreatedOnServer) {
+        if (limitError != null) {
+          if (ref.mounted) {
+            ref.read(syncErrorProvider.notifier).set(null);
+            unawaited(ref.read(appConfigProvider.notifier).refresh());
+            unawaited(refresh());
+          }
+          return (null, limitError);
+        }
         return (
           null,
-          'Could not insert a page right now. Make sure the latest database update is applied and check your connection.',
+          'Could not add a page right now. Check your connection and try again.',
         );
       }
+      effectiveCharIds = taggedCharIds;
     }
 
+    final newPage = StoryPage(
+      id: pageId,
+      authorChildId: authorId,
+      pageNumber: assignedPos,
+      characterIds: effectiveCharIds,
+    );
+
+    var needsNumberRefresh = false;
     final epoch = ++_mutationEpoch;
     _update(bookId, (b) {
       final mains = [...b.mainPages];
-      final insertIdx = (targetPos - 1).clamp(0, mains.length);
+      if (appendToEnd) {
+        final normalizedCount = mains.length + 1;
+        if (assignedPos == normalizedCount) {
+          // Matches server's contiguous 1..N normalization in `insert_page_at`.
+          final renumberedMains = [
+            for (var i = 0; i < mains.length; i++)
+              mains[i].copyWith(pageNumber: i + 1),
+            newPage.copyWith(pageNumber: normalizedCount),
+          ];
+          for (final p in renumberedMains) {
+            _pageEpochs[p.id] = (bookId, epoch);
+          }
+          return b.copyWith(pages: [...renumberedMains, ...b.endings]);
+        }
+        // Server has additional (e.g. RLS-hidden) main pages; keep existing
+        // page numbers distinct and refresh from server to sync numbering.
+        needsNumberRefresh = _syncable(bookId);
+        mains.add(newPage);
+        _pageEpochs[newPage.id] = (bookId, epoch);
+        return b.copyWith(pages: [...mains, ...b.endings]);
+      }
+      final insertIdx = (localTargetPos - 1).clamp(0, mains.length);
       mains.insert(insertIdx, newPage);
       final renumberedMains = [
         for (var i = 0; i < mains.length; i++)
@@ -1341,6 +1580,9 @@ class LibraryNotifier extends Notifier<List<Book>> {
       }
       return b.copyWith(pages: [...renumberedMains, ...b.endings]);
     });
+    if (needsNumberRefresh && ref.mounted) {
+      unawaited(refresh());
+    }
 
     final who =
         book.authorById(authorId)?.nickname ??
@@ -1350,7 +1592,9 @@ class LibraryNotifier extends Notifier<List<Book>> {
       bookId: bookId,
       type: BookEventType.pageAdded,
       actorChildId: authorId,
-      summary: '$who inserted Page $targetPos',
+      summary: appendToEnd
+          ? '$who added Page $assignedPos'
+          : '$who inserted Page $localTargetPos',
     );
     return (newPage, null);
   }
@@ -1633,58 +1877,128 @@ class LibraryNotifier extends Notifier<List<Book>> {
     }
   }
 
+  Future<Map<String, String>> _resolveExpiredArtworkUrls(
+    Book snapshot, {
+    Duration? timeout,
+    int maxConcurrency = 4,
+  }) async {
+    final pendingByPath = <String, String?>{};
+    void consider(String? path, String? ref) {
+      final trimmedPath = path?.trim() ?? '';
+      if (trimmedPath.isEmpty) return;
+      if (!AiService.isSignedUrlExpired(ref)) return;
+      pendingByPath.putIfAbsent(trimmedPath, () => ref);
+    }
+
+    for (final c in snapshot.characters) {
+      consider(c.imagePath, c.imageRef);
+    }
+    for (final p in snapshot.pages) {
+      consider(p.imagePath, p.imageRef);
+    }
+    if (pendingByPath.isEmpty) return const {};
+
+    final entries = pendingByPath.entries.toList();
+    final freshByPath = <String, String>{};
+    final workerCount = entries.length < maxConcurrency
+        ? entries.length
+        : maxConcurrency;
+    var nextIndex = 0;
+
+    Future<void> worker() async {
+      while (true) {
+        final idx = nextIndex++;
+        if (idx >= entries.length) return;
+        final entry = entries[idx];
+        try {
+          final future = _ai.resolveImageUrl(
+            bookId: snapshot.id,
+            imagePath: entry.key,
+            imageRef: entry.value,
+            forceRefresh: true,
+          );
+          final fresh = timeout != null
+              ? await future.timeout(timeout)
+              : await future;
+          if (fresh != null && fresh.isNotEmpty && fresh != entry.value) {
+            freshByPath[entry.key] = fresh;
+          }
+        } catch (_) {
+          // Leave unresolved so caller can surface recovery / fallback UI.
+        }
+      }
+    }
+
+    await Future.wait(List.generate(workerCount, (_) => worker()));
+    return freshByPath;
+  }
+
+  Book _mergeResolvedArtworkUrls(
+    Book target,
+    Map<String, String> freshByPath,
+  ) {
+    if (freshByPath.isEmpty) return target;
+    var changed = false;
+
+    final updatedChars = target.characters.map((c) {
+      final path = c.imagePath?.trim();
+      if (path != null && path.isNotEmpty) {
+        final fresh = freshByPath[path];
+        if (fresh != null &&
+            fresh != c.imageRef &&
+            AiService.isSignedUrlExpired(c.imageRef)) {
+          changed = true;
+          return c.copyWith(imageRef: fresh);
+        }
+      }
+      return c;
+    }).toList();
+
+    final updatedPages = target.pages.map((p) {
+      final path = p.imagePath?.trim();
+      if (path != null && path.isNotEmpty) {
+        final fresh = freshByPath[path];
+        if (fresh != null &&
+            fresh != p.imageRef &&
+            AiService.isSignedUrlExpired(p.imageRef)) {
+          changed = true;
+          return p.copyWith(imageRef: fresh);
+        }
+      }
+      return p;
+    }).toList();
+
+    return changed
+        ? target.copyWith(characters: updatedChars, pages: updatedPages)
+        : target;
+  }
+
+  /// Resolves expired signed URLs directly into an immutable [snapshot] without
+  /// modifying live library/editor state. Used during PDF export so the exact
+  /// verified snapshot is rendered without clobbering or absorbing concurrent
+  /// edits.
+  Future<Book> resolveBookArtworkSnapshot(
+    Book snapshot, {
+    Duration? timeout,
+  }) async {
+    final freshByPath = await _resolveExpiredArtworkUrls(
+      snapshot,
+      timeout: timeout,
+    );
+    return _mergeResolvedArtworkUrls(snapshot, freshByPath);
+  }
+
   /// Refreshes any expired 7-day signed URLs (`imageRef`) on a book's pages and
   /// characters using their persisted storage object paths (`imagePath`).
+  /// Merges fresh URLs onto the latest live book state so concurrent edits to
+  /// titles, text, characters, or page order are never overwritten.
   Future<Book?> refreshBookArtwork(String bookId) async {
     final book = byId(bookId);
     if (book == null) return null;
 
-    var changed = false;
-    final updatedChars = <BookCharacter>[];
-    for (final c in book.characters) {
-      if (c.imagePath != null &&
-          c.imagePath!.isNotEmpty &&
-          AiService.isSignedUrlExpired(c.imageRef)) {
-        final fresh = await _ai.resolveImageUrl(
-          bookId: book.id,
-          imagePath: c.imagePath,
-          imageRef: c.imageRef,
-          forceRefresh: true,
-        );
-        if (fresh != null && fresh.isNotEmpty && fresh != c.imageRef) {
-          updatedChars.add(c.copyWith(imageRef: fresh));
-          changed = true;
-          continue;
-        }
-      }
-      updatedChars.add(c);
-    }
-
-    final updatedPages = <StoryPage>[];
-    for (final p in book.pages) {
-      if (p.imagePath != null &&
-          p.imagePath!.isNotEmpty &&
-          AiService.isSignedUrlExpired(p.imageRef)) {
-        final fresh = await _ai.resolveImageUrl(
-          bookId: book.id,
-          imagePath: p.imagePath,
-          imageRef: p.imageRef,
-          forceRefresh: true,
-        );
-        if (fresh != null && fresh.isNotEmpty && fresh != p.imageRef) {
-          updatedPages.add(p.copyWith(imageRef: fresh));
-          changed = true;
-          continue;
-        }
-      }
-      updatedPages.add(p);
-    }
-
-    if (changed) {
-      _update(
-        bookId,
-        (b) => b.copyWith(characters: updatedChars, pages: updatedPages),
-      );
+    final freshByPath = await _resolveExpiredArtworkUrls(book);
+    if (freshByPath.isNotEmpty) {
+      _update(bookId, (latest) => _mergeResolvedArtworkUrls(latest, freshByPath));
     }
     return byId(bookId);
   }
@@ -1751,30 +2065,112 @@ class LibraryNotifier extends Notifier<List<Book>> {
     }
 
     if (nextIsLocal) {
-      final page = StoryPage(
-        id: _nid('page'),
-        authorChildId: next,
-        pageNumber: _nextPageNumber(book),
-        characterIds: book.mainPages.isEmpty
-            ? const []
-            : book.mainPages.last.characterIds,
+      final maxMainPages = book.effectiveMaxMainPages(
+        ref.read(currentAppConfigProvider).maxMainPagesPerBook,
       );
+      final canCreateNextPage =
+          maxMainPages == null || book.mainPages.length < maxMainPages;
+      final inheritedCharIds = book.mainPages.isEmpty
+          ? const <String>[]
+          : book.mainPages.last.characterIds;
+      StoryPage? confirmedPage;
+      String? limitNotice;
+
       if (_syncable(bookId)) {
+        final flushed = await _flushBookPages(bookId);
+        if (!flushed) return (null, _saveFailMsg);
         final turnOk = await _enqueue(() => _repo.setTurn(bookId, next));
         if (!turnOk) return (null, _saveFailMsg);
-      }
-      _update(
-        bookId,
-        (b) => b.copyWith(currentTurnChildId: next, pages: [...b.pages, page]),
-      );
-      if (_syncable(bookId)) {
-        _recordPendingDraft(bookId, page);
-        _enqueue(() async {
-          await _syncPageNow(bookId, page.id);
-          for (final cid in page.characterIds) {
-            await _repo.setPageCharacter(page.id, cid, present: true);
+
+        if (canCreateNextPage) {
+          final pageId = _nid('page');
+          var assignedPos = _nextPageNumber(book);
+          String? limitError;
+          var pageCreatedOnServer = false;
+          final taggedCharIds = <String>[];
+          final pageOk = await _enqueue(() async {
+            try {
+              assignedPos = await _repo.insertPageAt(
+                bookId: bookId,
+                pageId: pageId,
+                authorChildId: next,
+                position: null,
+              );
+              pageCreatedOnServer = true;
+            } catch (e) {
+              limitError = _extractPageLimitError(e);
+              rethrow;
+            }
+            for (final cid in inheritedCharIds) {
+              try {
+                await _repo.setPageCharacter(pageId, cid, present: true);
+                taggedCharIds.add(cid);
+              } catch (e) {
+                debugPrint('BookFort turn page character pre-tag skipped: $e');
+              }
+            }
+          });
+          if (pageOk || pageCreatedOnServer) {
+            confirmedPage = StoryPage(
+              id: pageId,
+              authorChildId: next,
+              pageNumber: assignedPos,
+              characterIds: taggedCharIds,
+            );
+          } else if (limitError != null) {
+            limitNotice = limitError;
+            if (ref.mounted) {
+              ref.read(syncErrorProvider.notifier).set(null);
+              unawaited(ref.read(appConfigProvider.notifier).refresh());
+              unawaited(refresh());
+            }
           }
-        });
+        } else {
+          limitNotice = 'This book already has $maxMainPages pages.';
+        }
+      } else if (canCreateNextPage) {
+        confirmedPage = StoryPage(
+          id: _nid('page'),
+          authorChildId: next,
+          pageNumber: _nextPageNumber(book),
+          characterIds: inheritedCharIds,
+        );
+      } else {
+        limitNotice = 'This book already has $maxMainPages pages.';
+      }
+
+      var needsNumberRefresh = false;
+      final turnEpoch = ++_mutationEpoch;
+      _update(bookId, (b) {
+        if (confirmedPage == null) {
+          return b.copyWith(currentTurnChildId: next);
+        }
+        final mains = [...b.mainPages];
+        final normalizedCount = mains.length + 1;
+        if (confirmedPage.pageNumber == normalizedCount) {
+          final renumberedMains = [
+            for (var i = 0; i < mains.length; i++)
+              mains[i].copyWith(pageNumber: i + 1),
+            confirmedPage.copyWith(pageNumber: normalizedCount),
+          ];
+          for (final p in renumberedMains) {
+            _pageEpochs[p.id] = (bookId, turnEpoch);
+          }
+          return b.copyWith(
+            currentTurnChildId: next,
+            pages: [...renumberedMains, ...b.endings],
+          );
+        }
+        needsNumberRefresh = _syncable(bookId);
+        mains.add(confirmedPage);
+        _pageEpochs[confirmedPage.id] = (bookId, turnEpoch);
+        return b.copyWith(
+          currentTurnChildId: next,
+          pages: [...mains, ...b.endings],
+        );
+      });
+      if (needsNumberRefresh && ref.mounted) {
+        unawaited(refresh());
       }
       final fromName = book.authorById(fromChildId)?.nickname ?? 'Author';
       final toName = book.authorById(next)?.nickname ?? 'Friend';
@@ -1784,7 +2180,7 @@ class LibraryNotifier extends Notifier<List<Book>> {
         actorChildId: fromChildId,
         summary: '$fromName passed the turn to $toName',
       );
-      return (next, null);
+      return (next, limitNotice);
     }
 
     // Cross-family friend on another device: confirm the server handoff BEFORE

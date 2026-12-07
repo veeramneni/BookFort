@@ -4,7 +4,11 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 import 'package:bookfort/app/theme.dart';
 import 'package:bookfort/features/auth/onboarding_providers.dart';
 import 'package:bookfort/features/family/family_providers.dart';
+import 'package:bookfort/features/settings/settings_screen.dart';
+import 'package:bookfort/services/subscription_service.dart';
 import 'package:bookfort/ui/components.dart';
+import 'package:bookfort/ui/privacy_policy_screen.dart';
+import 'package:bookfort/ui/delete_account_flow.dart';
 
 class ConsentScreen extends ConsumerStatefulWidget {
   const ConsentScreen({super.key});
@@ -17,7 +21,29 @@ class _ConsentScreenState extends ConsumerState<ConsentScreen> {
   bool _agreeAi = false;
   bool _agreeCollab = false;
   bool _busy = false;
+  bool _deletingAccount = false;
   String? _error;
+
+  Future<void> _confirmAndDeleteAccount() async {
+    if (_busy || _deletingAccount) return;
+    final sub =
+        ref.read(subscriptionProvider).asData?.value ??
+        SubscriptionSnapshot.unconfiguredFree;
+    setState(() {
+      _deletingAccount = true;
+      _error = null;
+    });
+    try {
+      await runDeleteAccountFlow(
+        context: context,
+        ref: ref,
+        hasActiveSubscription: sub.isPro,
+        openUrl: ref.read(urlOpenerProvider),
+      );
+    } finally {
+      if (mounted) setState(() => _deletingAccount = false);
+    }
+  }
 
   Future<void> _grant() async {
     if (_busy || !_agreeAi) return;
@@ -47,8 +73,11 @@ class _ConsentScreenState extends ConsumerState<ConsentScreen> {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final t = theme.textTheme;
-    final canProceed = _agreeAi && !_busy;
+    final canProceed = _agreeAi && !_busy && !_deletingAccount;
     final draft = ref.watch(pendingChildDraftProvider);
+    final accountManagementEnabled = ref.watch(
+      accountManagementEnabledProvider,
+    );
 
     final compact = MediaQuery.sizeOf(context).width < 430;
 
@@ -120,7 +149,11 @@ class _ConsentScreenState extends ConsumerState<ConsentScreen> {
                         const _PromiseRow(
                           icon: Icons.mic_none_rounded,
                           color: SpColors.coral,
-                          text: 'Voice dictation is transcribed on-device and audio is never stored.',
+                          text: 'Optional dictation uses the microphone on supported devices. BookFort saves story text, not microphone recordings.',
+                        ),
+                        TextButton(
+                          onPressed: () => openPrivacyPolicy(context),
+                          child: const Text('Privacy Policy'),
                         ),
                         const Divider(height: 28),
                         CheckboxListTile(
@@ -134,8 +167,7 @@ class _ConsentScreenState extends ConsumerState<ConsentScreen> {
                             style: t.titleSmall,
                           ),
                           subtitle: const Text(
-                            'I consent to sending scrubbed story prompts (no child names) '
-                            'to Google Vertex AI to generate illustrations and coaching questions.',
+                            'As a parent or guardian, I allow BookFort to store profiles and books with Supabase and send story text, prompts and reference images to Google Cloud Vertex AI for safety checks, coaching, illustrations and narration. Keep personal details out of stories.',
                           ),
                         ),
                         const SizedBox(height: 8),
@@ -151,8 +183,7 @@ class _ConsentScreenState extends ConsumerState<ConsentScreen> {
                             style: t.titleSmall,
                           ),
                           subtitle: const Text(
-                            'I consent to sharing approved story pages with a sibling or '
-                            'friend whose parent I explicitly approve.',
+                            'I allow another family I approve to see our child’s nickname, avatar and shared book content. Siblings on this account can write together separately.',
                           ),
                         ),
                         const SizedBox(height: 10),
@@ -190,6 +221,25 @@ class _ConsentScreenState extends ConsumerState<ConsentScreen> {
                     ),
                   ),
                 ),
+                if (accountManagementEnabled) ...[
+                  const SizedBox(height: 16),
+                  Center(
+                    child: TextButton.icon(
+                      style: TextButton.styleFrom(
+                        foregroundColor: SpColors.coral,
+                      ),
+                      onPressed: _deletingAccount
+                          ? null
+                          : _confirmAndDeleteAccount,
+                      icon: const Icon(Icons.delete_forever_outlined, size: 18),
+                      label: Text(
+                        _deletingAccount
+                            ? 'Deleting account…'
+                            : 'Delete Account',
+                      ),
+                    ),
+                  ),
+                ],
               ],
             ),
           ),

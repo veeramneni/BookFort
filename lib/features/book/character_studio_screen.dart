@@ -5,9 +5,11 @@ import 'package:bookfort/app/theme.dart';
 import 'package:bookfort/data/models/book_models.dart';
 import 'package:bookfort/features/book/library_providers.dart';
 import 'package:bookfort/features/family/family_providers.dart';
+import 'package:bookfort/services/content_report_service.dart';
 import 'package:bookfort/ui/components.dart';
 import 'package:bookfort/ui/history_sheet.dart';
 import 'package:bookfort/ui/illustration_frame.dart';
+import 'package:bookfort/ui/report_content_sheet.dart';
 import 'package:bookfort/ui/voice_button.dart';
 
 class _CharacterIdea {
@@ -533,6 +535,15 @@ class _CharacterStudioScreenState extends ConsumerState<CharacterStudioScreen> {
                                     painting: ch.status == GenStatus.working,
                                     characters: [ch],
                                     emptyHint: ch.fullDescription,
+                                    onReport: () => showReportContentSheet(
+                                      context,
+                                      contentType:
+                                          ReportedContentType.characterPortrait,
+                                      bookId: book.id,
+                                      targetId: ch.id,
+                                      outputExcerpt:
+                                          ch.imagePath ?? ch.imageRef ?? ch.name,
+                                    ),
                                   ),
                                 ),
                                 const SizedBox(height: 10),

@@ -402,6 +402,8 @@ class Book {
     this.activity = const [],
     this.status = BookStatus.draft,
     this.isSample = false,
+    this.hasServerMaxMainPages = false,
+    this.serverMaxMainPages,
   });
 
   final String id;
@@ -419,6 +421,20 @@ class Book {
   final DateTime createdAt;
   final DateTime updatedAt;
   final bool isSample;
+
+  /// True when [serverMaxMainPages] was resolved by the server for this book
+  /// (accounting for any BookFort Plus co-author on collaborative books).
+  final bool hasServerMaxMainPages;
+
+  /// Server-resolved main-page cap for this book (`null` = unlimited when
+  /// [hasServerMaxMainPages] is true).
+  final int? serverMaxMainPages;
+
+  /// Effective main-page cap for this book (`null` = unlimited).
+  /// Prefers the server-resolved book cap when present and falls back to the
+  /// signed-in parent's [fallbackMaxPages].
+  int? effectiveMaxMainPages(int? fallbackMaxPages) =>
+      hasServerMaxMainPages ? serverMaxMainPages : fallbackMaxPages;
 
   ArtStylePreset get artStyle => artStyleById(artStyleId);
   bool get isPublished => status == BookStatus.published;
@@ -452,25 +468,38 @@ class Book {
     return '${names.sublist(0, names.length - 1).join(', ')} & ${names.last}';
   }
 
-  String? get coverImageRef {
+  /// Paired cover artwork source from the first illustrated page (or character
+  /// fallback) so [coverImageRef] and [coverImagePath] always belong to the
+  /// same illustration.
+  ({String? imageRef, String? imagePath})? get coverArtwork {
     for (final p in pages) {
-      if (p.imageRef != null && p.imageRef!.isNotEmpty) return p.imageRef;
+      if (p.hasImage) {
+        return (
+          imageRef: p.imageRef != null && p.imageRef!.isNotEmpty
+              ? p.imageRef
+              : null,
+          imagePath: p.imagePath != null && p.imagePath!.isNotEmpty
+              ? p.imagePath
+              : null,
+        );
+      }
     }
     for (final c in characters) {
-      if (c.imageRef != null && c.imageRef!.isNotEmpty) return c.imageRef;
+      final hasRef = c.imageRef != null && c.imageRef!.isNotEmpty;
+      final hasPath = c.imagePath != null && c.imagePath!.isNotEmpty;
+      if (hasRef || hasPath) {
+        return (
+          imageRef: hasRef ? c.imageRef : null,
+          imagePath: hasPath ? c.imagePath : null,
+        );
+      }
     }
     return null;
   }
 
-  String? get coverImagePath {
-    for (final p in pages) {
-      if (p.imagePath != null && p.imagePath!.isNotEmpty) return p.imagePath;
-    }
-    for (final c in characters) {
-      if (c.imagePath != null && c.imagePath!.isNotEmpty) return c.imagePath;
-    }
-    return null;
-  }
+  String? get coverImageRef => coverArtwork?.imageRef;
+
+  String? get coverImagePath => coverArtwork?.imagePath;
 
   int get totalWords => pages.fold(0, (sum, p) => sum + p.wordCount);
   int get illustratedCount => pages.where((p) => p.hasImage).length;
@@ -522,6 +551,9 @@ class Book {
     List<StoryPage>? pages,
     List<BookActivityEvent>? activity,
     BookStatus? status,
+    bool? hasServerMaxMainPages,
+    int? serverMaxMainPages,
+    bool clearServerMaxMainPages = false,
   }) => Book(
     id: id,
     title: title ?? this.title,
@@ -538,6 +570,11 @@ class Book {
     createdAt: createdAt,
     updatedAt: DateTime.now(),
     isSample: isSample,
+    hasServerMaxMainPages:
+        hasServerMaxMainPages ?? this.hasServerMaxMainPages,
+    serverMaxMainPages: clearServerMaxMainPages
+        ? null
+        : (serverMaxMainPages ?? this.serverMaxMainPages),
   );
 
   Map<String, dynamic> toJson() => {
@@ -556,6 +593,8 @@ class Book {
     'created_at': createdAt.toIso8601String(),
     'updated_at': updatedAt.toIso8601String(),
     'is_sample': isSample,
+    if (hasServerMaxMainPages) 'has_server_max_main_pages': true,
+    if (hasServerMaxMainPages) 'server_max_main_pages': serverMaxMainPages,
   };
 
   factory Book.fromJson(Map<String, dynamic> j) => Book(
@@ -584,6 +623,8 @@ class Book {
     updatedAt: DateTime.tryParse(j['updated_at'] as String? ?? '') ??
         DateTime.now(),
     isSample: j['is_sample'] as bool? ?? false,
+    hasServerMaxMainPages: j['has_server_max_main_pages'] == true,
+    serverMaxMainPages: (j['server_max_main_pages'] as num?)?.toInt(),
   );
 }
 

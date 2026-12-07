@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
@@ -6,14 +7,18 @@ import 'package:go_router/go_router.dart';
 import 'package:bookfort/app/theme.dart';
 import 'package:bookfort/data/models/book_models.dart';
 import 'package:bookfort/features/book/library_providers.dart';
+import 'package:bookfort/services/content_report_service.dart';
 import 'package:bookfort/services/narration_service.dart';
+import 'package:bookfort/ui/book_page_flip_view.dart';
 import 'package:bookfort/ui/coach_bubble.dart';
 import 'package:bookfort/ui/components.dart';
 import 'package:bookfort/ui/history_sheet.dart';
 import 'package:bookfort/ui/illustration_frame.dart';
+import 'package:bookfort/ui/report_content_sheet.dart';
 
 class BookReaderScreen extends ConsumerStatefulWidget {
   const BookReaderScreen({super.key, required this.bookId});
+
   final String bookId;
 
   @override
@@ -21,12 +26,15 @@ class BookReaderScreen extends ConsumerStatefulWidget {
 }
 
 class _BookReaderScreenState extends ConsumerState<BookReaderScreen> {
-  final _controller = PageController();
+  final _controller = BookPageFlipController();
   late final NarrationService _narration;
   int _slide = 0;
   bool _celebrate = false;
+  bool _audioEnabled = false;
   bool _narrating = false;
   bool _publishing = false;
+  int _readToken = 0;
+  final Set<String> _narratedPageIds = {};
 
   @override
   void initState() {
@@ -41,33 +49,143 @@ class _BookReaderScreenState extends ConsumerState<BookReaderScreen> {
 
   @override
   void dispose() {
+    _readToken++;
     _narration.stop();
     _controller.dispose();
     super.dispose();
   }
 
-  Future<void> _speak(Book book, StoryPage page) async {
-    if (page.text.trim().isEmpty) return;
+  StoryPage? _storyPageForSlide(Book book, int slide) {
+    if (slide < 1 || slide > book.pages.length) return null;
+    return book.pages[slide - 1];
+  }
+
+  void _prefetchNextPage(Book book, int currentSlide) {
+    if (!_audioEnabled) return;
+    final nextSlide = currentSlide + 1;
+    final nextPage = _storyPageForSlide(book, nextSlide);
+    if (nextPage == null || nextPage.text.trim().isEmpty) return;
+    unawaited(
+      _narration.prefetchPage(
+        bookId: book.id,
+        pageId: nextPage.id,
+        text: nextPage.text,
+        ageBand: book.ageBand,
+        nicknames: book.authors.map((a) => a.nickname).toList(),
+        moderationToken: nextPage.hasVerifiedModeration
+            ? nextPage.moderationToken
+            : null,
+      ),
+    );
+  }
+
+  Future<void> _speak(
+    Book book,
+    StoryPage page, {
+    required int slideIndex,
+    bool silentBlank = false,
+  }) async {
+    if (page.text.trim().isEmpty) {
+      if (!silentBlank && mounted) {
+        showSpToast(
+          context,
+          'Write a few words first to hear them read aloud!',
+          icon: Icons.info_outline_rounded,
+        );
+      }
+      return;
+    }
+
+    final token = ++_readToken;
     setState(() => _narrating = true);
     try {
-      final err = await ref
-          .read(narrationServiceProvider)
-          .speakPage(
-            bookId: book.id,
-            pageId: page.id,
-            text: page.text,
-            ageBand: book.ageBand,
-            nicknames: book.authors.map((a) => a.nickname).toList(),
-            moderationToken: page.hasVerifiedModeration
-                ? page.moderationToken
-                : null,
-          );
-      if (err != null && mounted) {
+      final err = await _narration.speakPage(
+        bookId: book.id,
+        pageId: page.id,
+        text: page.text,
+        ageBand: book.ageBand,
+        nicknames: book.authors.map((a) => a.nickname).toList(),
+        moderationToken: page.hasVerifiedModeration
+            ? page.moderationToken
+            : null,
+      );
+      if (!mounted || token != _readToken) return;
+      if (err != null) {
         showSpToast(context, err, icon: Icons.info_outline_rounded);
+      } else {
+        setState(() => _narratedPageIds.add(page.id));
+        _prefetchNextPage(book, slideIndex);
       }
     } finally {
-      if (mounted) setState(() => _narrating = false);
+      if (mounted && token == _readToken) {
+        setState(() => _narrating = false);
+      }
     }
+  }
+
+  void _toggleAudio(Book book) {
+    if (_audioEnabled) {
+      _readToken++;
+      setState(() {
+        _audioEnabled = false;
+        _narrating = false;
+      });
+      unawaited(_narration.stop());
+      return;
+    }
+
+    setState(() => _audioEnabled = true);
+    if (_controller.isTurning) {
+      // Turn is still in flight; arm the toggle and let onPageSettled start
+      // playback once the destination page lands.
+      final targetPage = _storyPageForSlide(book, _slide);
+      if (targetPage != null && targetPage.text.trim().isNotEmpty) {
+        _prefetchNextPage(book, _slide - 1);
+      }
+      return;
+    }
+    final currentPage = _storyPageForSlide(book, _slide);
+    if (currentPage != null) {
+      if (currentPage.text.trim().isNotEmpty) {
+        unawaited(
+          _speak(book, currentPage, slideIndex: _slide, silentBlank: true),
+        );
+      } else {
+        _prefetchNextPage(book, _slide);
+      }
+    } else if (_slide == 0) {
+      // Armed from the cover: warm Page 1 so opening the book speaks right away.
+      _prefetchNextPage(book, 0);
+    }
+  }
+
+  /// Fired when a turn commits: update page indicator and stop old audio immediately.
+  void _handlePageChanged(int newSlide) {
+    _readToken++;
+    unawaited(_narration.stop());
+    setState(() {
+      _slide = newSlide;
+      _narrating = false;
+    });
+  }
+
+  /// Fired when the page finishes landing: start auto-reading the visible page.
+  void _handlePageSettled(Book book, int settledSlide) {
+    if (!mounted || !_audioEnabled || _slide != settledSlide) return;
+    final latestBook = ref.read(bookProvider(widget.bookId)) ?? book;
+    if (settledSlide == 0) {
+      _prefetchNextPage(latestBook, 0);
+      return;
+    }
+    final page = _storyPageForSlide(latestBook, settledSlide);
+    if (page == null) return;
+    if (page.text.trim().isEmpty) {
+      _prefetchNextPage(latestBook, settledSlide);
+      return;
+    }
+    unawaited(
+      _speak(latestBook, page, slideIndex: settledSlide, silentBlank: true),
+    );
   }
 
   Future<void> _exportPdf(Book book) =>
@@ -172,7 +290,13 @@ class _BookReaderScreenState extends ConsumerState<BookReaderScreen> {
 
     // Slides: 0 = Cover, 1..N = Pages, N+1 = Back Cover (Authorship Meter)
     final totalSlides = book.pages.length + 2;
-    final compactBar = MediaQuery.sizeOf(context).width < 440;
+    final visibleSlide = _slide.clamp(0, totalSlides - 1);
+    final compactBar = MediaQuery.sizeOf(context).width < 460;
+    final currentPage = _storyPageForSlide(book, visibleSlide);
+    final showFixedAudioControl =
+        _audioEnabled &&
+        currentPage != null &&
+        currentPage.text.trim().isNotEmpty;
 
     return Scaffold(
       appBar: AppBar(
@@ -184,33 +308,39 @@ class _BookReaderScreenState extends ConsumerState<BookReaderScreen> {
           overflow: TextOverflow.ellipsis,
         ),
         actions: [
-          if (_slide >= 1 && _slide <= book.pages.length)
-            ValueListenableBuilder<bool>(
-              valueListenable: _narration.isPlaying,
-              builder: (context, isPlaying, _) => IconButton(
-                tooltip: isPlaying
-                    ? 'Stop Reading Aloud'
-                    : 'Read This Page Aloud',
-                visualDensity: compactBar ? VisualDensity.compact : null,
-                onPressed: _narrating
-                    ? null
-                    : isPlaying
-                    ? () => _narration.stop()
-                    : () => _speak(book, book.pages[_slide - 1]),
-                icon: _narrating
-                    ? const SizedBox(
-                        width: 18,
-                        height: 18,
-                        child: CircularProgressIndicator(strokeWidth: 2),
-                      )
-                    : Icon(
-                        isPlaying
-                            ? Icons.stop_circle_rounded
-                            : Icons.volume_up_rounded,
-                        color: isPlaying ? SpColors.grape : null,
+          ValueListenableBuilder<bool>(
+            valueListenable: _narration.isPlaying,
+            builder: (context, isPlaying, _) {
+              final showReportNarration =
+                  currentPage != null &&
+                  (isPlaying || _narratedPageIds.contains(currentPage.id));
+              return Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  _ReadAloudToggleButton(
+                    enabled: _audioEnabled,
+                    isPlaying: isPlaying,
+                    isLoading: _narrating,
+                    compact: compactBar,
+                    onPressed: () => _toggleAudio(book),
+                  ),
+                  if (showReportNarration)
+                    IconButton(
+                      tooltip: 'Report narration',
+                      visualDensity: compactBar ? VisualDensity.compact : null,
+                      onPressed: () => showReportContentSheet(
+                        context,
+                        contentType: ReportedContentType.pageNarration,
+                        bookId: book.id,
+                        targetId: currentPage.id,
+                        outputExcerpt: currentPage.text,
                       ),
-              ),
-            ),
+                      icon: const Icon(Icons.flag_outlined, size: 20),
+                    ),
+                ],
+              );
+            },
+          ),
           if (!book.isSample)
             IconButton(
               tooltip: 'Story Log & History',
@@ -323,29 +453,67 @@ class _BookReaderScreenState extends ConsumerState<BookReaderScreen> {
           Column(
             children: [
               Expanded(
-                child: PageView.builder(
-                  controller: _controller,
-                  itemCount: totalSlides,
-                  onPageChanged: (i) {
-                    ref.read(narrationServiceProvider).stop();
-                    setState(() => _slide = i);
-                  },
-                  itemBuilder: (context, index) {
-                    if (index == 0) return _CoverSlide(book: book);
-                    if (index == totalSlides - 1) {
-                      return _AuthorshipSlide(
-                        book: book,
-                        onExportPdf: () => _exportPdf(book),
-                      );
-                    }
-                    return _StoryPageSlide(
-                      book: book,
-                      page: book.pages[index - 1],
-                      pageNumber: index,
+                child: LayoutBuilder(
+                  builder: (context, constraints) {
+                    final isTwoPageSpread =
+                        constraints.maxWidth >= 640 &&
+                        constraints.maxWidth > constraints.maxHeight;
+                    return BookPageFlipView(
+                      controller: _controller,
+                      itemCount: totalSlides,
+                      twoPageSpread: isTwoPageSpread,
+                      onPageChanged: _handlePageChanged,
+                      onPageSettled: (i) => _handlePageSettled(book, i),
+                      itemBuilder: (context, index) {
+                        if (index == 0) {
+                          return _CoverSlide(
+                            book: book,
+                            rightStackDepth: math.min(3, book.pages.length),
+                          );
+                        }
+                        if (index == totalSlides - 1) {
+                          return _AuthorshipSlide(
+                            book: book,
+                            leftStackDepth: math.min(3, book.pages.length),
+                            onExportPdf: () => _exportPdf(book),
+                          );
+                        }
+                        final page = book.pages[index - 1];
+                        return _StoryPageSlide(
+                          book: book,
+                          page: page,
+                          pageNumber: index,
+                          leftStackDepth: index.clamp(1, 3),
+                          rightStackDepth: (totalSlides - 1 - index).clamp(
+                            1,
+                            3,
+                          ),
+                        );
+                      },
                     );
                   },
                 ),
               ),
+              // Fixed replay / status bar stays visible without scrolling on short screens.
+              if (showFixedAudioControl)
+                ValueListenableBuilder<bool>(
+                  valueListenable: _narration.isPlaying,
+                  builder: (context, isPlaying, _) => Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 4, 16, 0),
+                    child: Center(
+                      child: _PageAudioChip(
+                        isPlaying: isPlaying,
+                        isLoading: _narrating || _controller.isTurning,
+                        onReplay: () => _speak(
+                          book,
+                          currentPage,
+                          slideIndex: visibleSlide,
+                          silentBlank: true,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
               Padding(
                 padding: const EdgeInsets.symmetric(
                   horizontal: 16,
@@ -371,23 +539,23 @@ class _BookReaderScreenState extends ConsumerState<BookReaderScreen> {
                                   tapTargetSize:
                                       MaterialTapTargetSize.shrinkWrap,
                                 ),
-                          onPressed: _slide > 0
-                              ? () => _controller.previousPage(
-                                  duration: const Duration(milliseconds: 260),
-                                  curve: Curves.easeOut,
-                                )
+                          onPressed: visibleSlide > 0
+                              ? () => _controller.previousPage()
                               : null,
-                          icon: const Icon(Icons.chevron_left_rounded, size: 18),
+                          icon: const Icon(
+                            Icons.chevron_left_rounded,
+                            size: 18,
+                          ),
                           label: Text(compact ? 'Prev' : 'Previous'),
                         ),
                         const SizedBox(width: 8),
                         Expanded(
                           child: Text(
-                            _slide == 0
+                            visibleSlide == 0
                                 ? 'Front Cover'
-                                : (_slide == totalSlides - 1
+                                : (visibleSlide == totalSlides - 1
                                       ? 'About the Authors'
-                                      : 'Page $_slide of ${book.pages.length}'),
+                                      : 'Page $visibleSlide of ${book.pages.length}'),
                             textAlign: TextAlign.center,
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
@@ -404,11 +572,8 @@ class _BookReaderScreenState extends ConsumerState<BookReaderScreen> {
                                   tapTargetSize:
                                       MaterialTapTargetSize.shrinkWrap,
                                 ),
-                          onPressed: _slide < totalSlides - 1
-                              ? () => _controller.nextPage(
-                                  duration: const Duration(milliseconds: 260),
-                                  curve: Curves.easeOut,
-                                )
+                          onPressed: visibleSlide < totalSlides - 1
+                              ? () => _controller.nextPage()
                               : null,
                           icon: const Icon(
                             Icons.chevron_right_rounded,
@@ -430,13 +595,170 @@ class _BookReaderScreenState extends ConsumerState<BookReaderScreen> {
   }
 }
 
+/// Persistent ON/OFF toggle for auto-reading each page aloud as the reader
+/// turns through the book.
+class _ReadAloudToggleButton extends StatelessWidget {
+  const _ReadAloudToggleButton({
+    required this.enabled,
+    required this.isPlaying,
+    required this.isLoading,
+    required this.compact,
+    required this.onPressed,
+  });
+
+  final bool enabled;
+  final bool isPlaying;
+  final bool isLoading;
+  final bool compact;
+  final VoidCallback onPressed;
+
+  @override
+  Widget build(BuildContext context) {
+    final tooltip = enabled ? 'Turn Off Read Aloud' : 'Turn On Read Aloud';
+    final fg = enabled ? Colors.white : SpColors.inkSoft;
+    final bg = enabled ? SpColors.grape : Colors.white;
+    final border = enabled ? SpColors.grape : SpColors.line;
+
+    final iconWidget = isLoading
+        ? SizedBox(
+            width: 16,
+            height: 16,
+            child: CircularProgressIndicator(strokeWidth: 2, color: fg),
+          )
+        : Icon(
+            enabled
+                ? (isPlaying
+                      ? Icons.graphic_eq_rounded
+                      : Icons.volume_up_rounded)
+                : Icons.volume_off_rounded,
+            size: 19,
+            color: fg,
+          );
+
+    if (compact) {
+      return Semantics(
+        button: true,
+        toggled: enabled,
+        label: tooltip,
+        child: Tooltip(
+          message: tooltip,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 2),
+            child: InkWell(
+              onTap: onPressed,
+              borderRadius: BorderRadius.circular(999),
+              child: AnimatedContainer(
+                duration: const Duration(milliseconds: 180),
+                padding: const EdgeInsets.all(8),
+                decoration: BoxDecoration(
+                  color: enabled ? bg : Colors.transparent,
+                  borderRadius: BorderRadius.circular(999),
+                  border: enabled
+                      ? Border.all(color: border, width: 1.5)
+                      : null,
+                ),
+                child: iconWidget,
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+
+    return Semantics(
+      button: true,
+      toggled: enabled,
+      label: tooltip,
+      child: Tooltip(
+        message: tooltip,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 4),
+          child: InkWell(
+            onTap: onPressed,
+            borderRadius: BorderRadius.circular(999),
+            child: AnimatedContainer(
+              duration: const Duration(milliseconds: 180),
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+              decoration: BoxDecoration(
+                color: bg,
+                borderRadius: BorderRadius.circular(999),
+                border: Border.all(color: border, width: 1.5),
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  iconWidget,
+                  const SizedBox(width: 6),
+                  Text(
+                    enabled
+                        ? (isPlaying ? 'Reading' : 'Read Aloud On')
+                        : 'Read Aloud',
+                    style: Theme.of(
+                      context,
+                    ).textTheme.labelMedium?.copyWith(color: fg),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _PageAudioChip extends StatelessWidget {
+  const _PageAudioChip({
+    required this.isPlaying,
+    required this.isLoading,
+    required this.onReplay,
+  });
+
+  final bool isPlaying;
+  final bool isLoading;
+  final VoidCallback onReplay;
+
+  @override
+  Widget build(BuildContext context) {
+    if (isLoading) {
+      return const Pill(
+        label: 'Starting read-aloud…',
+        icon: Icons.volume_up_rounded,
+        color: SpColors.grape,
+      );
+    }
+    if (isPlaying) {
+      return const Pill(
+        label: 'Reading aloud',
+        icon: Icons.graphic_eq_rounded,
+        color: SpColors.grape,
+      );
+    }
+    return Material(
+      color: Colors.transparent,
+      child: InkWell(
+        onTap: onReplay,
+        borderRadius: BorderRadius.circular(999),
+        child: const Pill(
+          label: 'Read again',
+          icon: Icons.replay_rounded,
+          color: SpColors.grape,
+        ),
+      ),
+    );
+  }
+}
+
 class _CoverSlide extends StatelessWidget {
-  const _CoverSlide({required this.book});
+  const _CoverSlide({required this.book, required this.rightStackDepth});
+
   final Book book;
+  final int rightStackDepth;
 
   @override
   Widget build(BuildContext context) {
     final t = Theme.of(context).textTheme;
+    final artwork = book.coverArtwork;
     return LayoutBuilder(
       builder: (context, constraints) {
         final isWideSpread =
@@ -455,12 +777,12 @@ class _CoverSlide extends StatelessWidget {
             180.0,
             constraints.maxHeight - outerVPad * 2,
           );
-          final innerWidth = math.max(200.0, maxCardWidth - cardPad * 2);
+          final innerWidth = math.max(200.0, maxCardWidth - cardPad * 2 - 12);
           final innerHeight = math.max(120.0, maxCardHeight - cardPad * 2);
           const gap = 28.0;
           final imageSize = math.min(
-            460.0,
-            math.min(innerHeight, (innerWidth - gap) * 0.50),
+            440.0,
+            math.min(innerHeight, (innerWidth - gap) * 0.48),
           );
 
           return Center(
@@ -474,8 +796,15 @@ class _CoverSlide extends StatelessWidget {
                   maxWidth: maxCardWidth,
                   maxHeight: maxCardHeight,
                 ),
-                child: SpCard(
-                  padding: EdgeInsets.all(cardPad),
+                child: BookPageSurface(
+                  kind: BookSurfaceKind.frontCover,
+                  rightStackDepth: rightStackDepth,
+                  padding: EdgeInsets.fromLTRB(
+                    cardPad + 8,
+                    cardPad,
+                    cardPad,
+                    cardPad,
+                  ),
                   child: Row(
                     crossAxisAlignment: CrossAxisAlignment.center,
                     children: [
@@ -483,11 +812,19 @@ class _CoverSlide extends StatelessWidget {
                         dimension: imageSize,
                         child: IllustrationFrame(
                           style: book.artStyle,
-                          imageRef: book.coverImageRef,
-                          imagePath: book.coverImagePath,
+                          imageRef: artwork?.imageRef,
+                          imagePath: artwork?.imagePath,
                           bookId: book.id,
                           characters: book.characters,
                           emptyHint: book.storyIdea,
+                          onReport: () => showReportContentSheet(
+                            context,
+                            contentType: ReportedContentType.bookCover,
+                            bookId: book.id,
+                            targetId: book.id,
+                            outputExcerpt:
+                                artwork?.imagePath ?? artwork?.imageRef,
+                          ),
                         ),
                       ),
                       const SizedBox(width: gap),
@@ -541,8 +878,10 @@ class _CoverSlide extends StatelessWidget {
             padding: const EdgeInsets.all(20),
             child: ConstrainedBox(
               constraints: const BoxConstraints(maxWidth: 480),
-              child: SpCard(
-                padding: const EdgeInsets.all(22),
+              child: BookPageSurface(
+                kind: BookSurfaceKind.frontCover,
+                rightStackDepth: rightStackDepth,
+                padding: const EdgeInsets.fromLTRB(26, 22, 22, 22),
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
                   children: [
@@ -553,11 +892,19 @@ class _CoverSlide extends StatelessWidget {
                       ),
                       child: IllustrationFrame(
                         style: book.artStyle,
-                        imageRef: book.coverImageRef,
-                        imagePath: book.coverImagePath,
+                        imageRef: artwork?.imageRef,
+                        imagePath: artwork?.imagePath,
                         bookId: book.id,
                         characters: book.characters,
                         emptyHint: book.storyIdea,
+                        onReport: () => showReportContentSheet(
+                          context,
+                          contentType: ReportedContentType.bookCover,
+                          bookId: book.id,
+                          targetId: book.id,
+                          outputExcerpt:
+                              artwork?.imagePath ?? artwork?.imageRef,
+                        ),
                       ),
                     ),
                     const SizedBox(height: 18),
@@ -604,11 +951,15 @@ class _StoryPageSlide extends StatelessWidget {
     required this.book,
     required this.page,
     required this.pageNumber,
+    required this.leftStackDepth,
+    required this.rightStackDepth,
   });
 
   final Book book;
   final StoryPage page;
   final int pageNumber;
+  final int leftStackDepth;
+  final int rightStackDepth;
 
   @override
   Widget build(BuildContext context) {
@@ -636,12 +987,17 @@ class _StoryPageSlide extends StatelessWidget {
             180.0,
             constraints.maxHeight - outerVPad * 2,
           );
-          final innerWidth = math.max(200.0, maxCardWidth - cardPad * 2);
+          final stackAllowance = (leftStackDepth + rightStackDepth) * 3.0;
+          final innerWidth = math.max(
+            200.0,
+            maxCardWidth - cardPad * 2 - stackAllowance,
+          );
           final innerHeight = math.max(120.0, maxCardHeight - cardPad * 2);
-          const gap = 28.0;
+          const spineGap = 44.0;
+          final halfInnerWidth = math.max(100.0, (innerWidth - spineGap) / 2);
           final imageSize = math.min(
-            460.0,
-            math.min(innerHeight, (innerWidth - gap) * 0.52),
+            440.0,
+            math.min(innerHeight, halfInnerWidth),
           );
 
           return Center(
@@ -655,23 +1011,42 @@ class _StoryPageSlide extends StatelessWidget {
                   maxWidth: maxCardWidth,
                   maxHeight: maxCardHeight,
                 ),
-                child: SpCard(
+                child: BookPageSurface(
+                  kind: BookSurfaceKind.twoPageSpread,
+                  leftStackDepth: leftStackDepth,
+                  rightStackDepth: rightStackDepth,
                   padding: EdgeInsets.all(cardPad),
                   child: Row(
                     crossAxisAlignment: CrossAxisAlignment.center,
                     children: [
-                      SizedBox.square(
-                        dimension: imageSize,
-                        child: IllustrationFrame(
-                          style: book.artStyle,
-                          imageRef: page.imageRef,
-                          imagePath: page.imagePath,
-                          bookId: book.id,
-                          characters: chars.isEmpty ? book.characters : chars,
-                          emptyHint: page.text,
+                      // Left facing page: square illustration centered on its page.
+                      Expanded(
+                        child: Center(
+                          child: SizedBox.square(
+                            dimension: imageSize,
+                            child: IllustrationFrame(
+                              style: book.artStyle,
+                              imageRef: page.imageRef,
+                              imagePath: page.imagePath,
+                              bookId: book.id,
+                              characters: chars.isEmpty
+                                  ? book.characters
+                                  : chars,
+                              emptyHint: page.text,
+                              onReport: () => showReportContentSheet(
+                                context,
+                                contentType:
+                                    ReportedContentType.pageIllustration,
+                                bookId: book.id,
+                                targetId: page.id,
+                                outputExcerpt: page.imagePath ?? page.imageRef,
+                              ),
+                            ),
+                          ),
                         ),
                       ),
-                      const SizedBox(width: gap),
+                      const SizedBox(width: spineGap),
+                      // Right facing page: scrollable story text.
                       Expanded(
                         child: SingleChildScrollView(
                           child: Column(
@@ -715,7 +1090,7 @@ class _StoryPageSlide extends StatelessWidget {
           );
         }
 
-        final portraitMaxImage = (constraints.maxHeight * 0.56).clamp(
+        final portraitMaxImage = (constraints.maxHeight * 0.54).clamp(
           180.0,
           440.0,
         );
@@ -724,8 +1099,10 @@ class _StoryPageSlide extends StatelessWidget {
             padding: const EdgeInsets.all(20),
             child: ConstrainedBox(
               constraints: const BoxConstraints(maxWidth: 520),
-              child: SpCard(
-                padding: const EdgeInsets.all(22),
+              child: BookPageSurface(
+                kind: BookSurfaceKind.singlePage,
+                rightStackDepth: rightStackDepth,
+                padding: const EdgeInsets.fromLTRB(26, 22, 22, 22),
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
                   children: [
@@ -750,6 +1127,13 @@ class _StoryPageSlide extends StatelessWidget {
                         bookId: book.id,
                         characters: chars.isEmpty ? book.characters : chars,
                         emptyHint: page.text,
+                        onReport: () => showReportContentSheet(
+                          context,
+                          contentType: ReportedContentType.pageIllustration,
+                          bookId: book.id,
+                          targetId: page.id,
+                          outputExcerpt: page.imagePath ?? page.imageRef,
+                        ),
                       ),
                     ),
                     const SizedBox(height: 18),
@@ -779,8 +1163,14 @@ class _StoryPageSlide extends StatelessWidget {
 }
 
 class _AuthorshipSlide extends StatelessWidget {
-  const _AuthorshipSlide({required this.book, required this.onExportPdf});
+  const _AuthorshipSlide({
+    required this.book,
+    required this.leftStackDepth,
+    required this.onExportPdf,
+  });
+
   final Book book;
+  final int leftStackDepth;
   final VoidCallback onExportPdf;
 
   @override
@@ -793,8 +1183,10 @@ class _AuthorshipSlide extends StatelessWidget {
         padding: const EdgeInsets.all(24),
         child: ConstrainedBox(
           constraints: const BoxConstraints(maxWidth: 480),
-          child: SpCard(
-            padding: const EdgeInsets.all(28),
+          child: BookPageSurface(
+            kind: BookSurfaceKind.backCover,
+            leftStackDepth: leftStackDepth,
+            padding: const EdgeInsets.fromLTRB(28, 28, 32, 28),
             child: Column(
               mainAxisSize: MainAxisSize.min,
               children: [

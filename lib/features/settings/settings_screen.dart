@@ -7,16 +7,23 @@ import 'package:bookfort/core/env.dart';
 import 'package:bookfort/data/models/parent_profile.dart';
 import 'package:bookfort/features/auth/onboarding_providers.dart';
 import 'package:bookfort/features/family/family_providers.dart';
+import 'package:bookfort/services/app_config_service.dart';
 import 'package:bookfort/services/app_info_service.dart';
 import 'package:bookfort/services/feedback_service.dart';
 import 'package:bookfort/services/subscription_service.dart';
 import 'package:bookfort/ui/components.dart';
+import 'package:bookfort/ui/privacy_policy_screen.dart';
+import 'package:bookfort/ui/delete_account_flow.dart';
 
 /// Injectable URL opener so widget tests can assert exact legal/store URLs
 /// without invoking a platform browser.
 final urlOpenerProvider = Provider<Future<bool> Function(Uri)>(
   (_) => (uri) => launchUrl(uri, mode: LaunchMode.externalApplication),
 );
+
+/// Controls whether remote account actions (Delete Account, Sign Out) are
+/// rendered in Settings. Defaults to `AppEnv.remote`; overridable in tests.
+final accountManagementEnabledProvider = Provider<bool>((_) => AppEnv.remote);
 
 /// Grown-up Settings screen (accessed from Parent Studio, behind the parental gate).
 class SettingsScreen extends ConsumerStatefulWidget {
@@ -29,7 +36,9 @@ class SettingsScreen extends ConsumerStatefulWidget {
 class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   String? _purchasingPackageId;
   bool _restoring = false;
+  bool _refreshing = false;
   bool _revokingConsent = false;
+  bool _deletingAccount = false;
 
   Future<void> _openUrl(Uri uri, {required String label}) async {
     try {
@@ -91,6 +100,16 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
       }
     } finally {
       if (mounted) setState(() => _restoring = false);
+    }
+  }
+
+  Future<void> _refreshSubscription() async {
+    if (_purchasingPackageId != null || _restoring || _refreshing) return;
+    setState(() => _refreshing = true);
+    try {
+      await ref.read(subscriptionProvider.notifier).refresh();
+    } finally {
+      if (mounted) setState(() => _refreshing = false);
     }
   }
 
@@ -175,6 +194,22 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     }
   }
 
+  Future<void> _confirmAndDeleteAccount(SubscriptionSnapshot snapshot) async {
+    if (_deletingAccount) return;
+    setState(() => _deletingAccount = true);
+    try {
+      await runDeleteAccountFlow(
+        context: context,
+        ref: ref,
+        hasActiveSubscription: snapshot.isPro,
+        onManageSubscription: () => _manageSubscription(snapshot),
+        openUrl: ref.read(urlOpenerProvider),
+      );
+    } finally {
+      if (mounted) setState(() => _deletingAccount = false);
+    }
+  }
+
   Future<void> _signOut() async {
     ref.read(pendingChildDraftProvider.notifier).clear();
     ref.read(activeKidProvider.notifier).exit();
@@ -190,9 +225,14 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     final subAsync = ref.watch(subscriptionProvider);
     final versionAsync = ref.watch(appVersionProvider);
     final parent = ref.watch(parentProfileProvider).asData?.value;
+    final accountManagementEnabled = ref.watch(
+      accountManagementEnabledProvider,
+    );
     final email = AppEnv.remote
         ? ref.watch(supabaseClientProvider).auth.currentUser?.email
         : null;
+    final currentSub =
+        subAsync.asData?.value ?? SubscriptionSnapshot.unconfiguredFree;
     final versionInfo =
         versionAsync.asData?.value ??
         AppVersionInfo(
@@ -215,7 +255,12 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                 subtitle: 'Manage your family plan and store purchases.',
               ),
               const SizedBox(height: 12),
-              _buildSubscriptionCard(context, t, subAsync),
+              AnimatedSize(
+                duration: const Duration(milliseconds: 220),
+                curve: Curves.easeOutCubic,
+                alignment: Alignment.topCenter,
+                child: _buildSubscriptionCard(context, t, subAsync),
+              ),
               const SizedBox(height: 24),
               const SectionTitle(
                 'Feedback',
@@ -258,12 +303,9 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                       icon: Icons.privacy_tip_outlined,
                       iconColor: SpColors.mint,
                       title: 'Privacy Policy',
-                      subtitle: 'bookfort.app/privacy',
-                      trailingIcon: Icons.open_in_new_rounded,
-                      onTap: () => _openUrl(
-                        AppLinks.privacyPolicy,
-                        label: 'Privacy Policy',
-                      ),
+                      subtitle: 'How BookFort uses your information',
+                      trailingIcon: Icons.chevron_right_rounded,
+                      onTap: () => openPrivacyPolicy(context),
                     ),
                   ],
                 ),
@@ -309,14 +351,26 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                             : _confirmAndRevokeConsent,
                       ),
                     ],
-                    if (AppEnv.remote) ...[
+                    if (accountManagementEnabled) ...[
+                      const Divider(height: 1, indent: 64),
+                      _SettingsTile(
+                        icon: Icons.delete_forever_outlined,
+                        iconColor: SpColors.coral,
+                        title: 'Delete Account',
+                        subtitle: _deletingAccount
+                            ? 'Deleting account and family data…'
+                            : 'Permanently delete your account, child profiles, and books',
+                        onTap: _deletingAccount
+                            ? null
+                            : () => _confirmAndDeleteAccount(currentSub),
+                      ),
                       const Divider(height: 1, indent: 64),
                       _SettingsTile(
                         icon: Icons.logout_rounded,
                         iconColor: SpColors.coral,
                         title: 'Sign Out',
                         subtitle: 'Sign out of this device',
-                        onTap: _signOut,
+                        onTap: _deletingAccount ? null : _signOut,
                       ),
                     ],
                   ],
@@ -362,6 +416,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
 
     final snapshot =
         subAsync.asData?.value ?? SubscriptionSnapshot.unconfiguredFree;
+    final appConfig = ref.watch(currentAppConfigProvider);
     final busy = _purchasingPackageId != null || _restoring;
 
     return SpCard(
@@ -385,10 +440,16 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                 IconButton(
                   tooltip: 'Refresh subscription',
                   visualDensity: VisualDensity.compact,
-                  onPressed: busy
+                  onPressed: (busy || _refreshing || subAsync.isLoading)
                       ? null
-                      : () => ref.read(subscriptionProvider.notifier).refresh(),
-                  icon: const Icon(Icons.refresh_rounded, size: 20),
+                      : _refreshSubscription,
+                  icon: (_refreshing || subAsync.isLoading)
+                      ? const SizedBox(
+                          width: 16,
+                          height: 16,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : const Icon(Icons.refresh_rounded, size: 20),
                 ),
               ],
             ],
@@ -399,6 +460,10 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
           _MonthlyQuotaMeter(
             imagesUsed: snapshot.imagesUsed,
             imagesLimit: snapshot.imagesLimit,
+            maxPagesPerBook: snapshot.isPro
+                ? appConfig.proMaxMainPagesPerBook
+                : appConfig.freeMaxMainPagesPerBook,
+            proMaxPagesPerBook: appConfig.proMaxMainPagesPerBook,
             isPro: snapshot.isPro,
           ),
           if (snapshot.errorMessage != null) ...[
@@ -463,11 +528,15 @@ class _MonthlyQuotaMeter extends StatelessWidget {
   const _MonthlyQuotaMeter({
     required this.imagesUsed,
     required this.imagesLimit,
+    required this.maxPagesPerBook,
+    required this.proMaxPagesPerBook,
     required this.isPro,
   });
 
   final int? imagesUsed;
   final int imagesLimit;
+  final int? maxPagesPerBook;
+  final int? proMaxPagesPerBook;
   final bool isPro;
 
   @override
@@ -481,6 +550,16 @@ class _MonthlyQuotaMeter extends StatelessWidget {
     final barColor = nearCap
         ? SpColors.coral
         : (isPro ? SpColors.mint : SpColors.grape);
+    final pagesAccent = isPro ? SpColors.mint : SpColors.grape;
+    final hasHigherPlusCap =
+        !isPro &&
+        maxPagesPerBook != null &&
+        (proMaxPagesPerBook == null || proMaxPagesPerBook! > maxPagesPerBook!);
+    final pagesLabel = maxPagesPerBook == null
+        ? 'Unlimited'
+        : hasHigherPlusCap
+        ? 'Up to $maxPagesPerBook (Plus: ${proMaxPagesPerBook ?? 'unlimited'})'
+        : 'Up to $maxPagesPerBook';
 
     return Container(
       padding: const EdgeInsets.all(12),
@@ -517,6 +596,20 @@ class _MonthlyQuotaMeter extends StatelessWidget {
               ),
             ),
           ],
+          const SizedBox(height: 8),
+          Wrap(
+            alignment: WrapAlignment.spaceBetween,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            spacing: 8,
+            runSpacing: 2,
+            children: [
+              Text('Pages per book', style: t.titleSmall),
+              Text(
+                pagesLabel,
+                style: t.labelMedium?.copyWith(color: pagesAccent),
+              ),
+            ],
+          ),
         ],
       ),
     );

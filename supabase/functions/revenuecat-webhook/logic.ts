@@ -11,6 +11,13 @@ export type IncomingEventDecision =
   | { action: 'deduplicated' }
   | { action: 'stale'; reason: string };
 
+export function isTestStoreEvent(event: Record<string, unknown>): boolean {
+  // Some RevenueCat events include the dashboard app ID but omit the store.
+  const bookFortTestStoreAppId = 'appff935c349f';
+  return String(event.store ?? '').trim().toUpperCase() === 'TEST_STORE' ||
+    event.app_id === bookFortTestStoreAppId;
+}
+
 export function parseEpochMs(raw: unknown): number | null {
   if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
     return Math.trunc(raw);

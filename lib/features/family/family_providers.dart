@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import 'package:bookfort/app/age_band_config.dart';
@@ -9,6 +11,7 @@ import 'package:bookfort/data/models/child_profile.dart';
 import 'package:bookfort/data/models/parent_profile.dart';
 import 'package:bookfort/data/repositories/family_repository.dart';
 import 'package:bookfort/features/auth/onboarding_providers.dart';
+import 'package:bookfort/services/app_info_service.dart';
 
 const devParentId = 'dev-parent';
 
@@ -51,13 +54,39 @@ final authStateProvider = StreamProvider<AuthState>(
 );
 
 class ParentNotifier extends AsyncNotifier<ParentProfile?> {
+  String? _checkedInParentId;
+
   @override
   Future<ParentProfile?> build() async {
     if (kBypassAuthAndConsent) return _devParent;
     ref.watch(authStateProvider);
     final user = ref.watch(supabaseClientProvider).auth.currentUser;
-    if (user == null) return null;
-    return ref.read(familyRepositoryProvider).fetchOrCreateParent(user);
+    if (user == null) {
+      _checkedInParentId = null;
+      return null;
+    }
+    final profile = await ref.read(familyRepositoryProvider).fetchOrCreateParent(
+      user,
+    );
+    if (_checkedInParentId != profile.id) {
+      _checkedInParentId = profile.id;
+      unawaited(_recordAppCheckIn(profile.id));
+    }
+    return profile;
+  }
+
+  Future<void> _recordAppCheckIn(String parentId) async {
+    try {
+      final info = await ref.read(appVersionProvider.future);
+      await ref
+          .read(familyRepositoryProvider)
+          .recordAppCheckIn(
+            parentId: parentId,
+            appVersion: info.compactVersion,
+            platform: info.platform,
+            osMajor: info.osMajor,
+          );
+    } catch (_) {}
   }
 
   Future<void> refreshConsentStatus() async {

@@ -37,6 +37,9 @@ class FamilyHubScreen extends ConsumerWidget {
     final books = ref.watch(libraryProvider);
     final pendingDraft = ref.watch(pendingChildDraftProvider);
     final isRemote = ref.watch(isRemoteModeProvider);
+    // Pre-warm subscription state so opening Settings renders immediately
+    // without a visible loading jump.
+    ref.listen(subscriptionProvider, (_, _) {});
     final t = Theme.of(context).textTheme;
     final width = MediaQuery.sizeOf(context).width;
     final compactAppBar = width < 520;

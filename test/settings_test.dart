@@ -6,9 +6,11 @@ import 'package:bookfort/app/theme.dart';
 import 'package:bookfort/core/env.dart';
 import 'package:bookfort/core/local_store.dart';
 import 'package:bookfort/data/models/parent_profile.dart';
+import 'package:bookfort/features/auth/consent_screen.dart';
 import 'package:bookfort/features/family/family_providers.dart';
 import 'package:bookfort/features/settings/settings_screen.dart';
 import 'package:bookfort/main.dart';
+import 'package:bookfort/services/account_deletion_service.dart';
 import 'package:bookfort/services/app_info_service.dart';
 import 'package:bookfort/services/feedback_service.dart';
 import 'package:bookfort/services/subscription_service.dart';
@@ -44,7 +46,13 @@ class _FakeSubscriptionService extends SubscriptionService {
 
   SubscriptionSnapshot _snapshot;
   int restoreCalls = 0;
+  int logOutCalls = 0;
   String? lastPurchasedId;
+
+  @override
+  Future<void> logOut() async {
+    logOutCalls++;
+  }
 
   @override
   Future<SubscriptionSnapshot> loadSnapshot({String? appUserId}) async =>
@@ -83,9 +91,46 @@ class _FakeSubscriptionService extends SubscriptionService {
   }
 }
 
+class _RecordingAccountDeletionService extends AccountDeletionService {
+  _RecordingAccountDeletionService({
+    this.errorToReturn,
+    this.requireManualAppleFallback = false,
+  }) : super(() => throw UnimplementedError());
+
+  final String? errorToReturn;
+  final bool requireManualAppleFallback;
+  int calls = 0;
+  final List<bool> manualFallbackFlags = [];
+
+  @override
+  Future<AccountDeletionResult> deleteAccount({
+    bool allowManualAppleRevoke = false,
+  }) async {
+    calls++;
+    manualFallbackFlags.add(allowManualAppleRevoke);
+    if (errorToReturn != null) {
+      return AccountDeletionResult(
+        status: AccountDeletionStatus.failed,
+        message: errorToReturn,
+      );
+    }
+    if (requireManualAppleFallback && !allowManualAppleRevoke) {
+      return const AccountDeletionResult(
+        status: AccountDeletionStatus.appleManualFallbackAvailable,
+        message:
+            'The Sign in with Apple credential does not match the Apple ID linked to this BookFort account.',
+      );
+    }
+    return AccountDeletionResult(
+      status: AccountDeletionStatus.deleted,
+      appleManualRevokeRequired: allowManualAppleRevoke,
+    );
+  }
+}
+
 void main() {
   testWidgets(
-    'settings opens from Parent Studio, opens Terms & Privacy URLs, submits feedback, and shows app version',
+    'settings opens from Parent Studio, opens Terms externally and Privacy in-app, submits feedback, and shows app version',
     (tester) async {
       tester.view.physicalSize = const Size(360, 780);
       tester.view.devicePixelRatio = 1;
@@ -170,7 +215,7 @@ void main() {
       expect(find.text('Free Plan'), findsOneWidget);
       expect(find.text('4 / 15 used'), findsOneWidget);
       expect(find.text('Best Value'), findsOneWidget);
-      await tester.drag(listScrollable, const Offset(0, -180));
+      await tester.drag(listScrollable, const Offset(0, -240));
       await tester.pumpAndSettle();
       await tester.tap(find.text('Restore Purchases'));
       await tester.pumpAndSettle();
@@ -207,7 +252,7 @@ void main() {
       expect(fakeFeedback.lastVersion, '1.2.3+42');
       expect(fakeFeedback.lastPlatform, 'ios');
 
-      // Legal links open exact bookfort.app URLs.
+      // Only the terms leave the app.
       await tester.scrollUntilVisible(
         find.text('Terms of Service'),
         150,
@@ -223,7 +268,10 @@ void main() {
       await tester.tap(find.text('Privacy Policy'));
       await tester.pumpAndSettle();
 
-      expect(openedUris, [AppLinks.termsOfService, AppLinks.privacyPolicy]);
+      expect(openedUris, [AppLinks.termsOfService]);
+      expect(find.text('Who receives information'), findsOneWidget);
+      await tester.pageBack();
+      await tester.pumpAndSettle();
 
       // App version displayed at bottom.
       await tester.scrollUntilVisible(
@@ -295,6 +343,411 @@ void main() {
     expect(pro.willRenew, isTrue);
     expect(pro.expirationDate?.year, 2027);
   });
+
+  test('formatCoarseOsMajor strips build strings and keeps major OS only', () {
+    expect(
+      formatCoarseOsMajor(
+        platform: TargetPlatform.iOS,
+        rawVersion: 'Version 18.2.1 (Build 22C161)',
+      ),
+      'iOS 18',
+    );
+    expect(
+      formatCoarseOsMajor(
+        platform: TargetPlatform.android,
+        rawVersion: '5.15.148-android14-11-g123456',
+      ),
+      'Android 14',
+    );
+    expect(
+      formatCoarseOsMajor(
+        platform: TargetPlatform.android,
+        rawVersion: 'REL 15 (SDK 35)',
+      ),
+      'Android 15',
+    );
+    expect(
+      formatCoarseOsMajor(
+        platform: TargetPlatform.android,
+        rawVersion: 'Linux 6.1.0-custom-kernel',
+      ),
+      'Android',
+    );
+    expect(
+      formatCoarseOsMajor(
+        platform: TargetPlatform.macOS,
+        rawVersion: 'Version 15.3 (Build 24D60)',
+      ),
+      'macOS 15',
+    );
+    expect(
+      formatCoarseOsMajor(
+        platform: TargetPlatform.iOS,
+        rawVersion: 'anything',
+        isWeb: true,
+      ),
+      'Web',
+    );
+  });
+
+  testWidgets(
+    'Delete Account requires typing DELETE, warns active Pro subscribers, and logs out on success',
+    (tester) async {
+      tester.view.physicalSize = const Size(390, 844);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      SharedPreferences.setMockInitialValues({});
+      final prefs = await SharedPreferences.getInstance();
+      final openedUris = <Uri>[];
+      final fakeDelete = _RecordingAccountDeletionService();
+      final fakeSub = _FakeSubscriptionService(
+        const SubscriptionSnapshot(
+          isConfigured: true,
+          isPro: true,
+          planTitle: 'BookFort Plus',
+          statusSummary: 'Active · Renews Jan 3, 2027',
+          imagesUsed: 12,
+          imagesLimit: kProMonthlyImageLimit,
+          willRenew: true,
+          managementUrl: 'https://apps.apple.com/account/subscriptions',
+        ),
+      );
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            sharedPrefsProvider.overrideWithValue(prefs),
+            accountManagementEnabledProvider.overrideWithValue(true),
+            accountDeletionServiceProvider.overrideWithValue(fakeDelete),
+            parentProfileProvider.overrideWith(() => _StaticParentNotifier()),
+            subscriptionServiceProvider.overrideWithValue(fakeSub),
+            urlOpenerProvider.overrideWithValue((uri) async {
+              openedUris.add(uri);
+              return true;
+            }),
+            appVersionProvider.overrideWith(
+              (_) async => const AppVersionInfo(
+                appName: 'BookFort',
+                version: '1.2.3',
+                buildNumber: '42',
+                platform: 'ios',
+              ),
+            ),
+          ],
+          child: MaterialApp(
+            theme: SpTheme.light(),
+            home: const SettingsScreen(),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      final listScrollable = find.descendant(
+        of: find.byType(SettingsScreen),
+        matching: find.byType(Scrollable),
+      );
+      await tester.scrollUntilVisible(
+        find.text('Delete Account'),
+        200,
+        scrollable: listScrollable,
+      );
+      await tester.ensureVisible(find.text('Delete Account'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Delete Account'));
+      await tester.pumpAndSettle();
+
+      // Dialog explains permanent deletion and warns active Pro subscribers.
+      expect(find.text('Delete Account?'), findsOneWidget);
+      expect(find.text('Active subscription reminder'), findsOneWidget);
+
+      // Tapping Manage Subscription inside the dialog opens store settings.
+      final dialogManageSub = find.descendant(
+        of: find.byType(AlertDialog),
+        matching: find.text('Manage Subscription'),
+      );
+      await tester.tap(dialogManageSub);
+      await tester.pumpAndSettle();
+      expect(openedUris, [AppLinks.appleManageSubscriptions]);
+
+      // Confirm button stays disabled until DELETE is typed.
+      final confirmButton = find.descendant(
+        of: find.byType(AlertDialog),
+        matching: find.widgetWithText(FilledButton, 'Delete Account'),
+      );
+      expect(tester.widget<FilledButton>(confirmButton).onPressed, isNull);
+
+      await tester.enterText(
+        find.descendant(
+          of: find.byType(AlertDialog),
+          matching: find.byType(TextField),
+        ),
+        'delete',
+      );
+      await tester.pumpAndSettle();
+      expect(tester.widget<FilledButton>(confirmButton).onPressed, isNotNull);
+
+      await tester.tap(confirmButton);
+      await tester.pumpAndSettle();
+
+      expect(fakeDelete.calls, 1);
+      expect(fakeSub.logOutCalls, 1);
+      expect(
+        find.text('Your account and family data have been deleted.'),
+        findsOneWidget,
+      );
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets('Delete Account keeps user signed in and shows error on failure', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    SharedPreferences.setMockInitialValues({});
+    final prefs = await SharedPreferences.getInstance();
+    final fakeDelete = _RecordingAccountDeletionService(
+      errorToReturn: 'Could not delete your account right now.',
+    );
+    final fakeSub = _FakeSubscriptionService(
+      SubscriptionSnapshot.unconfiguredFree,
+    );
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          sharedPrefsProvider.overrideWithValue(prefs),
+          accountManagementEnabledProvider.overrideWithValue(true),
+          accountDeletionServiceProvider.overrideWithValue(fakeDelete),
+          parentProfileProvider.overrideWith(() => _StaticParentNotifier()),
+          subscriptionServiceProvider.overrideWithValue(fakeSub),
+          appVersionProvider.overrideWith(
+            (_) async => const AppVersionInfo(
+              appName: 'BookFort',
+              version: '1.2.3',
+              buildNumber: '42',
+              platform: 'android',
+            ),
+          ),
+        ],
+        child: MaterialApp(
+          theme: SpTheme.light(),
+          home: const SettingsScreen(),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final listScrollable = find.descendant(
+      of: find.byType(SettingsScreen),
+      matching: find.byType(Scrollable),
+    );
+    await tester.scrollUntilVisible(
+      find.text('Delete Account'),
+      200,
+      scrollable: listScrollable,
+    );
+    await tester.ensureVisible(find.text('Delete Account'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Delete Account'));
+    await tester.pumpAndSettle();
+
+    // Free plan should not show the active subscription reminder.
+    expect(find.text('Active subscription reminder'), findsNothing);
+
+    await tester.enterText(
+      find.descendant(
+        of: find.byType(AlertDialog),
+        matching: find.byType(TextField),
+      ),
+      'DELETE',
+    );
+    await tester.pumpAndSettle();
+
+    await tester.tap(
+      find.descendant(
+        of: find.byType(AlertDialog),
+        matching: find.widgetWithText(FilledButton, 'Delete Account'),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(fakeDelete.calls, 1);
+    expect(fakeSub.logOutCalls, 0);
+    expect(
+      find.text('Could not delete your account right now.'),
+      findsOneWidget,
+    );
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('ConsentScreen allows deleting account when consent is revoked', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    SharedPreferences.setMockInitialValues({});
+    final prefs = await SharedPreferences.getInstance();
+    final fakeDelete = _RecordingAccountDeletionService();
+    final fakeSub = _FakeSubscriptionService(
+      SubscriptionSnapshot.unconfiguredFree,
+    );
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          sharedPrefsProvider.overrideWithValue(prefs),
+          accountManagementEnabledProvider.overrideWithValue(true),
+          accountDeletionServiceProvider.overrideWithValue(fakeDelete),
+          parentProfileProvider.overrideWith(() => _StaticParentNotifier()),
+          subscriptionServiceProvider.overrideWithValue(fakeSub),
+        ],
+        child: MaterialApp(
+          theme: SpTheme.light(),
+          home: const ConsentScreen(),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.ensureVisible(find.text('Delete Account'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Delete Account'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Delete Account?'), findsOneWidget);
+    await tester.enterText(
+      find.descendant(
+        of: find.byType(AlertDialog),
+        matching: find.byType(TextField),
+      ),
+      'DELETE',
+    );
+    await tester.pumpAndSettle();
+
+    await tester.tap(
+      find.descendant(
+        of: find.byType(AlertDialog),
+        matching: find.widgetWithText(FilledButton, 'Delete Account'),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(fakeDelete.calls, 1);
+    expect(fakeSub.logOutCalls, 1);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets(
+    'Delete Account offers Apple TN3194 manual fallback when Apple revocation cannot complete',
+    (tester) async {
+      tester.view.physicalSize = const Size(390, 844);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      SharedPreferences.setMockInitialValues({});
+      final prefs = await SharedPreferences.getInstance();
+      final openedUris = <Uri>[];
+      final fakeDelete = _RecordingAccountDeletionService(
+        requireManualAppleFallback: true,
+      );
+      final fakeSub = _FakeSubscriptionService(
+        SubscriptionSnapshot.unconfiguredFree,
+      );
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            sharedPrefsProvider.overrideWithValue(prefs),
+            accountManagementEnabledProvider.overrideWithValue(true),
+            accountDeletionServiceProvider.overrideWithValue(fakeDelete),
+            parentProfileProvider.overrideWith(() => _StaticParentNotifier()),
+            subscriptionServiceProvider.overrideWithValue(fakeSub),
+            urlOpenerProvider.overrideWithValue((uri) async {
+              openedUris.add(uri);
+              return true;
+            }),
+            appVersionProvider.overrideWith(
+              (_) async => const AppVersionInfo(
+                appName: 'BookFort',
+                version: '1.2.3',
+                buildNumber: '42',
+                platform: 'ios',
+              ),
+            ),
+          ],
+          child: MaterialApp(
+            theme: SpTheme.light(),
+            home: const SettingsScreen(),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      final listScrollable = find.descendant(
+        of: find.byType(SettingsScreen),
+        matching: find.byType(Scrollable),
+      );
+      await tester.scrollUntilVisible(
+        find.text('Delete Account'),
+        200,
+        scrollable: listScrollable,
+      );
+      await tester.ensureVisible(find.text('Delete Account'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Delete Account'));
+      await tester.pumpAndSettle();
+
+      await tester.enterText(
+        find.descendant(
+          of: find.byType(AlertDialog),
+          matching: find.byType(TextField),
+        ),
+        'DELETE',
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.descendant(
+          of: find.byType(AlertDialog),
+          matching: find.widgetWithText(FilledButton, 'Delete Account'),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // TN3194 manual fallback dialog appears with Apple Settings steps.
+      expect(
+        find.text('Disconnect Sign in with Apple Manually?'),
+        findsOneWidget,
+      );
+      expect(find.textContaining('Stop Using Apple ID'), findsOneWidget);
+
+      await tester.tap(find.text('Delete Account Anyway'));
+      await tester.pumpAndSettle();
+
+      // Post-deletion confirmation dialog shows manual Apple instructions + link.
+      expect(find.text('Account Deleted'), findsOneWidget);
+      await tester.tap(find.text('Open account.apple.com'));
+      await tester.pumpAndSettle();
+      expect(openedUris, [Uri.parse('https://account.apple.com')]);
+
+      await tester.tap(find.text('Done'));
+      await tester.pumpAndSettle();
+
+      expect(fakeDelete.calls, 2);
+      expect(fakeDelete.manualFallbackFlags, [false, true]);
+      expect(fakeSub.logOutCalls, 1);
+      expect(tester.takeException(), isNull);
+    },
+  );
 }
 
 class _StaticParentNotifier extends ParentNotifier {

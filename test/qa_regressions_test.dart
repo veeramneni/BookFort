@@ -1,11 +1,15 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 import 'package:pdf/widgets.dart' as pw;
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
@@ -31,6 +35,7 @@ import 'package:bookfort/services/narration_service.dart';
 import 'package:bookfort/services/pdf_service.dart';
 import 'package:bookfort/services/pdf_system_font_io.dart';
 import 'package:bookfort/services/subscription_service.dart';
+import 'package:bookfort/ui/book_page_flip_view.dart';
 import 'package:bookfort/ui/components.dart';
 import 'package:bookfort/ui/voice_button.dart';
 
@@ -138,6 +143,10 @@ class _CountingAiService extends AiService {
 
   int resolveUrlCalls = 0;
   int moderateCalls = 0;
+  Completer<void>? moderateGate;
+  Completer<void>? resolveUrlGate;
+  Completer<void>? resolveUrlStarted;
+  String? resolvedUrlOverride;
 
   @override
   Future<ModerationResult> moderate(
@@ -149,6 +158,9 @@ class _CountingAiService extends AiService {
     List<String> nicknames = const [],
   }) async {
     moderateCalls++;
+    if (moderateGate != null) {
+      await moderateGate!.future;
+    }
     return const ModerationResult(
       allowed: true,
       moderationToken: 'tok-qa',
@@ -164,7 +176,13 @@ class _CountingAiService extends AiService {
     bool forceRefresh = false,
   }) async {
     resolveUrlCalls++;
-    return 'asset:assets/sample/page_1.jpg';
+    if (resolveUrlStarted != null && !resolveUrlStarted!.isCompleted) {
+      resolveUrlStarted!.complete();
+    }
+    if (resolveUrlGate != null) {
+      await resolveUrlGate!.future;
+    }
+    return resolvedUrlOverride ?? 'asset:assets/sample/page_1.jpg';
   }
 
   @override
@@ -193,6 +211,83 @@ int _countPdfPages(Uint8List pdfBytes) {
   final raw = latin1.decode(pdfBytes, allowInvalid: true);
   // Count individual page dictionary objects (`/Type /Page` not followed by `s`).
   return RegExp(r'/Type\s*/Page(?![A-Za-z])').allMatches(raw).length;
+}
+
+List<int> _extractPdfRgbImageWidths(Uint8List pdfBytes) {
+  final raw = latin1.decode(pdfBytes, allowInvalid: true);
+  final widths = <int>[];
+  for (final match in RegExp(r'<<[^<>]*?/Subtype\s*/Image[^<>]*?>>').allMatches(
+    raw,
+  )) {
+    final dict = match.group(0)!;
+    if (!dict.contains('/ColorSpace /DeviceRGB') &&
+        !dict.contains('/ColorSpace/DeviceRGB')) {
+      continue;
+    }
+    final widthMatch = RegExp(r'/Width\s+(\d+)').firstMatch(dict);
+    if (widthMatch != null) {
+      widths.add(int.parse(widthMatch.group(1)!));
+    }
+  }
+  return widths;
+}
+
+/// Builds a minimal valid solid-color 8-bit RGB PNG of [width]×[height] pixels
+/// in pure Dart for resolution-downsampling tests.
+Uint8List _buildSolidRgbPng(int width, int height) {
+  int crc32(List<int> data) {
+    var crc = 0xFFFFFFFF;
+    for (final byte in data) {
+      crc ^= byte;
+      for (var i = 0; i < 8; i++) {
+        crc = (crc & 1) != 0 ? (crc >>> 1) ^ 0xEDB88320 : (crc >>> 1);
+      }
+    }
+    return crc ^ 0xFFFFFFFF;
+  }
+
+  List<int> chunk(String type, List<int> payload) {
+    final typeBytes = ascii.encode(type);
+    final headerAndData = <int>[...typeBytes, ...payload];
+    final out = ByteData(8 + payload.length + 4);
+    out.setUint32(0, payload.length, Endian.big);
+    final bytes = out.buffer.asUint8List();
+    bytes.setRange(4, 8, typeBytes);
+    bytes.setRange(8, 8 + payload.length, payload);
+    out.setUint32(8 + payload.length, crc32(headerAndData), Endian.big);
+    return bytes;
+  }
+
+  final ihdr = ByteData(13)
+    ..setUint32(0, width, Endian.big)
+    ..setUint32(4, height, Endian.big)
+    ..setUint8(8, 8) // bit depth
+    ..setUint8(9, 2) // color type: truecolor RGB
+    ..setUint8(10, 0)
+    ..setUint8(11, 0)
+    ..setUint8(12, 0);
+
+  // Filter byte 0 (None) + 3 RGB bytes per pixel per scanline.
+  final rowLen = 1 + width * 3;
+  final rawScanlines = Uint8List(rowLen * height);
+  for (var y = 0; y < height; y++) {
+    final base = y * rowLen;
+    rawScanlines[base] = 0;
+    for (var x = 0; x < width; x++) {
+      final px = base + 1 + x * 3;
+      rawScanlines[px] = 0x6C;
+      rawScanlines[px + 1] = 0x4C;
+      rawScanlines[px + 2] = 0xE0;
+    }
+  }
+  final compressed = zlib.encode(rawScanlines);
+
+  return Uint8List.fromList(<int>[
+    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+    ...chunk('IHDR', ihdr.buffer.asUint8List()),
+    ...chunk('IDAT', compressed),
+    ...chunk('IEND', const <int>[]),
+  ]);
 }
 
 Book _sampleCloudBook({
@@ -237,7 +332,11 @@ void main() {
     PdfService.localSystemFontLoaderForTest = null;
     PdfService.clearFallbackFontCacheForTest();
     PdfService.presentPdfOverrideForTest = null;
+    PdfService.presentPdfWithModeOverrideForTest = null;
+    PdfService.httpClientFactoryForTest = null;
+    PdfService.artworkDownloadTimeoutForTest = null;
     VoiceButton.onDeviceAvailabilityCheckForTest = null;
+    NarrationService.cloudNarrateInvokerForTest = null;
   });
 
   group('P1 · Durable cloud drafts survive failed saves and app restarts', () {
@@ -356,10 +455,248 @@ void main() {
 
         final bytes = await PdfService.buildBookPdf(book);
         expect(bytes, isNotEmpty);
-        // Cover (1) + Page 1 (1) + at least 1 continuation sheet (>= 3 pages total).
-        expect(_countPdfPages(bytes), greaterThanOrEqualTo(3));
+        // Cover (1) + Page 1 (1) + at least 1 continuation sheet + Authorship
+        // back page (1) => at least 4 sheets total.
+        expect(_countPdfPages(bytes), greaterThanOrEqualTo(4));
+        // Embedded illustrations must preserve RGB color space.
+        expect(latin1.decode(bytes, allowInvalid: true), contains('/DeviceRGB'));
       },
     );
+
+    test(
+      'storybook PDF includes cover, pages, authorship back page, and safe filenames',
+      () async {
+        expect(
+          PdfService.safeFileName('Pip / The Dragon: Part 1?'),
+          'Pip The Dragon Part 1.pdf',
+        );
+        expect(PdfService.safeFileName('   '), 'BookFort Story.pdf');
+
+        final book = Book(
+          id: 'b-storybook',
+          title: 'Pip Finds a Rainbow Cave',
+          storyIdea: 'Two friends explore a glowing cave.',
+          artStyleId: 'crayon',
+          ageBand: AgeBand.ages8to10,
+          authors: const [
+            BookAuthor(childId: 'c1', nickname: 'Maya', avatarKey: 'dragon'),
+            BookAuthor(childId: 'c2', nickname: 'Leo', avatarKey: 'fox'),
+          ],
+          pages: const [
+            StoryPage(
+              id: 'p1',
+              authorChildId: 'c1',
+              pageNumber: 1,
+              text: 'Pip packed a warm lantern and stepped inside.',
+              moderatedText: 'Pip packed a warm lantern and stepped inside.',
+              imageRef: 'asset:assets/sample/page_1.jpg',
+            ),
+            StoryPage(
+              id: 'p2',
+              authorChildId: 'c2',
+              pageNumber: 2,
+              text: 'They danced under glowing crystals until sunset.',
+              moderatedText: 'They danced under glowing crystals until sunset.',
+              imageRef: 'asset:assets/sample/page_2.jpg',
+              isAlternateEnding: true,
+            ),
+          ],
+          createdAt: DateTime(2026, 12, 1),
+          updatedAt: DateTime(2026, 12, 1),
+        );
+
+        final bytes = await PdfService.buildBookPdf(book);
+        expect(bytes, isNotEmpty);
+        // Cover (1) + 2 story pages + Authorship back page (1) = 4 pages.
+        expect(_countPdfPages(bytes), 4);
+        final raw = latin1.decode(bytes, allowInvalid: true);
+        expect(raw, contains('/DeviceRGB'));
+        // Cover reuses Page 1's 900x900 asset, so only 2 distinct RGB image
+        // XObjects are embedded (not 3), and neither is upscaled above 900px.
+        expect(_extractPdfRgbImageWidths(bytes), [900, 900]);
+      },
+    );
+
+    test(
+      'PDF artwork loader deduplicates downloads & XObjects, bounds concurrency, and downsamples only oversized images',
+      () async {
+        final sampleJpg = (await rootBundle.load(
+          'assets/sample/page_1.jpg',
+        )).buffer.asUint8List();
+        final oversizedPng = _buildSolidRgbPng(1600, 1600);
+
+        // 1. Deduplication + bounded concurrency across 10 distinct URLs + 2 duplicates.
+        var totalRequests = 0;
+        var inFlight = 0;
+        var maxInFlight = 0;
+        PdfService.httpClientFactoryForTest = () => MockClient((req) async {
+          totalRequests++;
+          inFlight++;
+          if (inFlight > maxInFlight) maxInFlight = inFlight;
+          await Future<void>.delayed(const Duration(milliseconds: 20));
+          inFlight--;
+          return http.Response.bytes(sampleJpg, 200);
+        });
+
+        final pages = <StoryPage>[
+          for (var i = 0; i < 10; i++)
+            StoryPage(
+              id: 'p-${i + 1}',
+              authorChildId: 'c1',
+              pageNumber: i + 1,
+              text: 'Page ${i + 1} adventure.',
+              moderatedText: 'Page ${i + 1} adventure.',
+              imagePath: 'books/b-eff/pages/art_${i + 1}.jpg',
+              imageRef: 'https://cdn.example.test/art_${i + 1}.jpg?sig=a',
+            ),
+          // Duplicate of page 1 via identical storage path (even with different signed URL).
+          const StoryPage(
+            id: 'p-11',
+            authorChildId: 'c1',
+            pageNumber: 11,
+            text: 'Reusing art 1.',
+            moderatedText: 'Reusing art 1.',
+            imagePath: 'books/b-eff/pages/art_1.jpg',
+            imageRef: 'https://cdn.example.test/art_1.jpg?sig=b',
+          ),
+        ];
+        final cloudBook = Book(
+          id: 'b-eff',
+          title: 'Concurrent Cloud Book',
+          storyIdea: 'Tests dedupe and bounded concurrency.',
+          artStyleId: 'watercolor',
+          ageBand: AgeBand.ages8to10,
+          authors: const [
+            BookAuthor(childId: 'c1', nickname: 'Maya', avatarKey: 'dragon'),
+          ],
+          pages: pages,
+          createdAt: DateTime(2026, 12, 1),
+          updatedAt: DateTime(2026, 12, 1),
+        );
+
+        final cloudBytes = await PdfService.buildBookPdf(cloudBook);
+        expect(totalRequests, 10);
+        expect(maxInFlight, greaterThan(1));
+        expect(maxInFlight, lessThanOrEqualTo(PdfService.maxArtworkConcurrency));
+        // Only 10 distinct RGB image XObjects embedded (Cover + Page 1 + Page 11 share one).
+        final cloudWidths = _extractPdfRgbImageWidths(cloudBytes);
+        expect(cloudWidths.length, 10);
+        expect(cloudWidths.every((w) => w == 900), isTrue);
+
+        // 2. Oversized image (1600x1600 > ~1358px @ 300 DPI for 326pt box) is
+        //    downsampled once and shared between Cover and Page 1.
+        var oversizedRequests = 0;
+        PdfService.httpClientFactoryForTest = () => MockClient((req) async {
+          oversizedRequests++;
+          return http.Response.bytes(oversizedPng, 200);
+        });
+
+        final hiResBook = Book(
+          id: 'b-hires',
+          title: 'High Res Book',
+          storyIdea: 'Tests 300 DPI downsampling.',
+          artStyleId: 'watercolor',
+          ageBand: AgeBand.ages8to10,
+          authors: const [
+            BookAuthor(childId: 'c1', nickname: 'Maya', avatarKey: 'dragon'),
+          ],
+          pages: const [
+            StoryPage(
+              id: 'p1',
+              authorChildId: 'c1',
+              pageNumber: 1,
+              text: 'A giant sparkling painting.',
+              moderatedText: 'A giant sparkling painting.',
+              imagePath: 'books/b-hires/pages/huge.png',
+              imageRef: 'https://cdn.example.test/huge.png',
+            ),
+          ],
+          createdAt: DateTime(2026, 12, 1),
+          updatedAt: DateTime(2026, 12, 1),
+        );
+
+        final hiResBytes = await PdfService.buildBookPdf(hiResBook);
+        expect(oversizedRequests, 1);
+        final expectedWidth =
+            (PdfService.standardIllustrationSize /
+                    72.0 *
+                    PdfService.printDpi)
+                .toInt();
+        // Embedded once (shared by Cover + Page 1) and downsampled to ~1358px.
+        expect(_extractPdfRgbImageWidths(hiResBytes), [expectedWidth]);
+      },
+    );
+
+    test('PDF cover keeps a page storage path paired with its own URL', () async {
+      final sampleJpg = (await rootBundle.load(
+        'assets/sample/page_2.jpg',
+      )).buffer.asUint8List();
+      var requests = 0;
+      PdfService.httpClientFactoryForTest = () => MockClient((_) async {
+        requests++;
+        return http.Response.bytes(sampleJpg, 200);
+      });
+      final book = Book(
+        id: 'b-cover-source',
+        title: 'Two Separate Illustrations',
+        storyIdea: 'Two pages with different artwork.',
+        artStyleId: 'watercolor',
+        ageBand: AgeBand.ages8to10,
+        authors: const [
+          BookAuthor(childId: 'c1', nickname: 'Maya', avatarKey: 'dragon'),
+        ],
+        pages: const [
+          StoryPage(
+            id: 'p1',
+            authorChildId: 'c1',
+            pageNumber: 1,
+            text: 'The sun rose over the hill.',
+            imagePath: 'books/b-cover-source/pages/p1.jpg',
+          ),
+          StoryPage(
+            id: 'p2',
+            authorChildId: 'c1',
+            pageNumber: 2,
+            text: 'The moon rose over the sea.',
+            imagePath: 'books/b-cover-source/pages/p2.jpg',
+            imageRef: 'https://cdn.example.test/p2.jpg',
+          ),
+        ],
+        createdAt: DateTime(2026, 12, 1),
+        updatedAt: DateTime(2026, 12, 1),
+      );
+      // Book cover getters also stay paired to Page 1 instead of mixing Page 1's
+      // storage path with Page 2's URL.
+      expect(book.coverImagePath, 'books/b-cover-source/pages/p1.jpg');
+      expect(book.coverImageRef, isNull);
+
+      await expectLater(
+        PdfService.buildBookPdf(book),
+        throwsA(
+          isA<PdfArtworkLoadException>().having(
+            (error) => error.missingLabels,
+            'missing artwork',
+            ['Cover', 'Page 1'],
+          ),
+        ),
+      );
+      expect(requests, 1);
+
+      final bestEffort = await PdfService.buildBookPdf(
+        book,
+        allowMissingArtwork: true,
+      );
+      expect(requests, 2);
+      expect(_extractPdfRgbImageWidths(bestEffort), hasLength(1));
+
+      final cacheOnly = await PdfService.buildBookPdf(
+        book,
+        allowMissingArtwork: true,
+        skipUncachedArtwork: true,
+      );
+      expect(requests, 2);
+      expect(_extractPdfRgbImageWidths(cacheOnly), isEmpty);
+    });
 
     test(
       'Japanese PDF refuses silent missing-glyph export on font failure and succeeds with a real Unicode font',
@@ -533,9 +870,602 @@ void main() {
         await tester.tap(find.text('Export'));
         await tester.pumpAndSettle();
 
+        expect(find.text('8×8" Book PDF Ready'), findsOneWidget);
+        await tester.tap(find.text('Save or Share Full-Color PDF'));
+        await tester.pumpAndSettle();
+
         expect(presentCalls, 1);
         // Artwork URL resolved once during refreshBookArtwork (not built & downloaded twice).
         expect(ai.resolveUrlCalls, 1);
+      },
+    );
+
+    testWidgets(
+      'exportBookPdfWithRecovery lets user choose Save/Share full-color PDF or Color Print',
+      (tester) async {
+        final recordedModes = <PdfExportMode>[];
+        PdfService.presentPdfWithModeOverrideForTest = (name, bytes, mode) async {
+          recordedModes.add(mode);
+          expect(name, 'Rainbow Book.pdf');
+          expect(bytes.length, greaterThan(100));
+        };
+
+        final book = Book(
+          id: 'b-mode-choice',
+          title: 'Rainbow Book',
+          storyIdea: 'A colorful rainbow adventure.',
+          artStyleId: 'watercolor',
+          ageBand: AgeBand.ages8to10,
+          authors: const [
+            BookAuthor(childId: 'c1', nickname: 'Maya', avatarKey: 'dragon'),
+          ],
+          pages: const [
+            StoryPage(
+              id: 'p1',
+              authorChildId: 'c1',
+              pageNumber: 1,
+              text: 'Colors filled the whole sky.',
+              moderatedText: 'Colors filled the whole sky.',
+              imageRef: 'asset:assets/sample/page_1.jpg',
+            ),
+          ],
+          createdAt: DateTime(2026, 12, 1),
+          updatedAt: DateTime(2026, 12, 1),
+        );
+        await LocalStore(prefs).writeBooks([book.toJson()]);
+
+        final container = ProviderContainer(
+          overrides: [
+            sharedPrefsProvider.overrideWithValue(prefs),
+            isRemoteModeProvider.overrideWithValue(false),
+            aiServiceProvider.overrideWith((ref) => _CountingAiService(ref)),
+          ],
+        );
+        addTearDown(container.dispose);
+
+        await tester.pumpWidget(
+          UncontrolledProviderScope(
+            container: container,
+            child: MaterialApp(
+              theme: SpTheme.light(),
+              home: Scaffold(
+                body: Consumer(
+                  builder: (context, ref, _) => FilledButton(
+                    onPressed: () =>
+                        exportBookPdfWithRecovery(context, ref, book),
+                    child: const Text('Export'),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        // 1. Choose Save or Share Full-Color PDF
+        await tester.tap(find.text('Export'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Save or Share Full-Color PDF'));
+        await tester.pumpAndSettle();
+
+        // 2. Choose Print Book (Color)
+        await tester.tap(find.text('Export'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Print Book (Color)'));
+        await tester.pumpAndSettle();
+
+        expect(recordedModes, [PdfExportMode.share, PdfExportMode.print]);
+      },
+    );
+
+    testWidgets(
+      'exportBookPdfWithRecovery shows progress and deduplicates concurrent safety checks',
+      (tester) async {
+        var presentCalls = 0;
+        PdfService.presentPdfOverrideForTest = (name, bytes) async {
+          presentCalls++;
+        };
+
+        late _CountingAiService ai;
+        final gate = Completer<void>();
+        final book = Book(
+          id: 'b-dedupe',
+          title: 'Concurrent Check Book',
+          storyIdea: 'Rapid taps should not multiply moderate-text calls.',
+          artStyleId: 'watercolor',
+          ageBand: AgeBand.ages8to10,
+          authors: const [
+            BookAuthor(childId: 'c1', nickname: 'Maya', avatarKey: 'dragon'),
+          ],
+          pages: const [
+            StoryPage(
+              id: 'p1',
+              authorChildId: 'c1',
+              pageNumber: 1,
+              text: 'A brave turtle sailed across the pond.',
+              imagePath: 'books/b-dedupe/pages/p1.png',
+              imageRef: 'asset:assets/sample/page_1.jpg',
+            ),
+          ],
+          createdAt: DateTime(2026, 12, 1),
+          updatedAt: DateTime(2026, 12, 1),
+        );
+        await LocalStore(prefs).writeBooks([book.toJson()]);
+
+        final container = ProviderContainer(
+          overrides: [
+            sharedPrefsProvider.overrideWithValue(prefs),
+            isRemoteModeProvider.overrideWithValue(false),
+            aiServiceProvider.overrideWith((ref) {
+              ai = _CountingAiService(ref)..moderateGate = gate;
+              return ai;
+            }),
+          ],
+        );
+        addTearDown(container.dispose);
+
+        await tester.pumpWidget(
+          UncontrolledProviderScope(
+            container: container,
+            child: MaterialApp(
+              theme: SpTheme.light(),
+              home: Scaffold(
+                body: Consumer(
+                  builder: (context, ref, _) => FilledButton(
+                    onPressed: () =>
+                        exportBookPdfWithRecovery(context, ref, book),
+                    child: const Text('Export'),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        // Trigger export and immediately trigger concurrent calls while blocked.
+        await tester.tap(find.text('Export'));
+        await tester.pump();
+        expect(find.byType(CircularProgressIndicator), findsOneWidget);
+
+        final extraVerify1 = container
+            .read(libraryProvider.notifier)
+            .verifyBookForSharing(book.id);
+        final extraVerify2 = container
+            .read(libraryProvider.notifier)
+            .verifyBookForSharing(book.id);
+
+        gate.complete();
+        await Future.wait([extraVerify1, extraVerify2]);
+        await tester.pumpAndSettle();
+
+        expect(find.byType(CircularProgressIndicator), findsNothing);
+        expect(find.text('8×8" Book PDF Ready'), findsOneWidget);
+        await tester.tap(find.text('Save or Share Full-Color PDF'));
+        await tester.pumpAndSettle();
+
+        expect(presentCalls, 1);
+        // Only 2 moderation calls total: 1 for book title/idea + 1 for page 1.
+        expect(ai.moderateCalls, 2);
+      },
+    );
+
+    testWidgets(
+      'exportBookPdfWithRecovery builds from the verified snapshot and never overwrites concurrent live edits',
+      (tester) async {
+        String? exportedName;
+        PdfService.presentPdfOverrideForTest = (name, bytes) async {
+          exportedName = name;
+          expect(bytes.length, greaterThan(100));
+        };
+
+        late _CountingAiService ai;
+        final resolveStarted = Completer<void>();
+        final resolveGate = Completer<void>();
+        final book = Book(
+          id: 'b-snapshot-race',
+          title: 'Verified Title',
+          storyIdea: 'Verified story idea.',
+          artStyleId: 'watercolor',
+          ageBand: AgeBand.ages8to10,
+          authors: const [
+            BookAuthor(childId: 'c1', nickname: 'Maya', avatarKey: 'dragon'),
+          ],
+          pages: const [
+            StoryPage(
+              id: 'p1',
+              authorChildId: 'c1',
+              pageNumber: 1,
+              text: 'Verified page words.',
+              moderatedText: 'Verified page words.',
+              imagePath: 'books/b-snapshot-race/pages/p1.png',
+              imageRef: '',
+            ),
+          ],
+          createdAt: DateTime(2026, 12, 1),
+          updatedAt: DateTime(2026, 12, 1),
+        );
+        await LocalStore(prefs).writeBooks([book.toJson()]);
+
+        final container = ProviderContainer(
+          overrides: [
+            sharedPrefsProvider.overrideWithValue(prefs),
+            isRemoteModeProvider.overrideWithValue(false),
+            aiServiceProvider.overrideWith((ref) {
+              ai = _CountingAiService(ref)
+                ..resolveUrlStarted = resolveStarted
+                ..resolveUrlGate = resolveGate;
+              return ai;
+            }),
+          ],
+        );
+        addTearDown(container.dispose);
+
+        await tester.pumpWidget(
+          UncontrolledProviderScope(
+            container: container,
+            child: MaterialApp(
+              theme: SpTheme.light(),
+              home: Scaffold(
+                body: Consumer(
+                  builder: (context, ref, _) => FilledButton(
+                    onPressed: () =>
+                        exportBookPdfWithRecovery(context, ref, book),
+                    child: const Text('Export'),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.text('Export'));
+        await tester.pump();
+        await resolveStarted.future;
+
+        // Simulate a concurrent live editor change while artwork is refreshing.
+        final notifier = container.read(libraryProvider.notifier);
+        notifier.updateBookMeta(
+          book.id,
+          title: 'Unverified Live Edit Title',
+          storyIdea: 'Unverified live idea.',
+        );
+        notifier.updatePageText(book.id, 'p1', 'Concurrent live editor words.');
+
+        resolveGate.complete();
+        await tester.pumpAndSettle();
+
+        // 1. Ready dialog & exported PDF must come strictly from the verified snapshot.
+        expect(find.text('Verified Title'), findsOneWidget);
+        expect(find.text('Unverified Live Edit Title'), findsNothing);
+        await tester.tap(find.text('Save or Share Full-Color PDF'));
+        await tester.pumpAndSettle();
+        expect(exportedName, 'Verified Title.pdf');
+
+        // 2. Live editor state must remain completely untouched by snapshot export.
+        final live = notifier.byId(book.id)!;
+        expect(live.title, 'Unverified Live Edit Title');
+        expect(live.pages.single.text, 'Concurrent live editor words.');
+        expect(live.pages.single.imageRef, '');
+      },
+    );
+
+    test(
+      'refreshBookArtwork merges fresh signed URLs without clobbering concurrent page edits',
+      () async {
+        final resolveStarted = Completer<void>();
+        final resolveGate = Completer<void>();
+        final book = Book(
+          id: 'b-refresh-merge',
+          title: 'Reader Book',
+          storyIdea: 'Merge-safe artwork refresh.',
+          artStyleId: 'watercolor',
+          ageBand: AgeBand.ages8to10,
+          authors: const [
+            BookAuthor(childId: 'c1', nickname: 'Maya', avatarKey: 'dragon'),
+          ],
+          pages: const [
+            StoryPage(
+              id: 'p1',
+              authorChildId: 'c1',
+              pageNumber: 1,
+              text: 'Old page words.',
+              imagePath: 'books/b-refresh-merge/pages/p1.png',
+              imageRef: '',
+            ),
+          ],
+          createdAt: DateTime(2026, 12, 1),
+          updatedAt: DateTime(2026, 12, 1),
+        );
+        await LocalStore(prefs).writeBooks([book.toJson()]);
+
+        final container = ProviderContainer(
+          overrides: [
+            sharedPrefsProvider.overrideWithValue(prefs),
+            isRemoteModeProvider.overrideWithValue(false),
+            aiServiceProvider.overrideWith(
+              (ref) => _CountingAiService(ref)
+                ..resolveUrlStarted = resolveStarted
+                ..resolveUrlGate = resolveGate
+                ..resolvedUrlOverride = 'https://cdn.example.test/fresh-p1.png',
+            ),
+          ],
+        );
+        addTearDown(container.dispose);
+
+        final notifier = container.read(libraryProvider.notifier);
+        final refreshFuture = notifier.refreshBookArtwork(book.id);
+        await resolveStarted.future;
+
+        // Concurrent edit while artwork refresh is in flight.
+        notifier.updatePageText(book.id, 'p1', 'Brand new kid sentence!');
+        resolveGate.complete();
+        final updated = await refreshFuture;
+
+        expect(updated, isNotNull);
+        expect(updated!.pages.single.text, 'Brand new kid sentence!');
+        expect(
+          updated.pages.single.imageRef,
+          'https://cdn.example.test/fresh-p1.png',
+        );
+      },
+    );
+
+    testWidgets(
+      'stalled artwork times out and recovery reuses successful downloads',
+      (tester) async {
+        var presentCalls = 0;
+        Uint8List? exportedBytes;
+        PdfService.presentPdfOverrideForTest = (name, bytes) async {
+          presentCalls++;
+          exportedBytes = bytes;
+        };
+        PdfService.artworkDownloadTimeoutForTest = const Duration(
+          milliseconds: 40,
+        );
+        final sampleJpg = (await rootBundle.load(
+          'assets/sample/page_2.jpg',
+        )).buffer.asUint8List();
+        var stalledRequests = 0;
+        var successfulRequests = 0;
+        PdfService.httpClientFactoryForTest = () => MockClient((request) {
+          if (request.url.path == '/stalled.png') {
+            stalledRequests++;
+            return Completer<http.Response>().future;
+          }
+          successfulRequests++;
+          return Future.value(http.Response.bytes(sampleJpg, 200));
+        });
+
+        final book = Book(
+          id: 'b-stalled-art',
+          title: 'Stalled Art Book',
+          storyIdea: 'Artwork download hangs.',
+          artStyleId: 'watercolor',
+          ageBand: AgeBand.ages8to10,
+          authors: const [
+            BookAuthor(childId: 'c1', nickname: 'Maya', avatarKey: 'dragon'),
+          ],
+          pages: const [
+            StoryPage(
+              id: 'p1',
+              authorChildId: 'c1',
+              pageNumber: 1,
+              text: 'A patient penguin waited for the sun.',
+              moderatedText: 'A patient penguin waited for the sun.',
+              imagePath: 'books/b-stalled-art/pages/p1.png',
+              imageRef: 'https://cdn.example.test/stalled.png',
+            ),
+            StoryPage(
+              id: 'p2',
+              authorChildId: 'c1',
+              pageNumber: 2,
+              text: 'The sun warmed the shore.',
+              moderatedText: 'The sun warmed the shore.',
+              imagePath: 'books/b-stalled-art/pages/p2.jpg',
+              imageRef: 'https://cdn.example.test/p2.jpg',
+            ),
+          ],
+          createdAt: DateTime(2026, 12, 1),
+          updatedAt: DateTime(2026, 12, 1),
+        );
+        await LocalStore(prefs).writeBooks([book.toJson()]);
+
+        final container = ProviderContainer(
+          overrides: [
+            sharedPrefsProvider.overrideWithValue(prefs),
+            isRemoteModeProvider.overrideWithValue(false),
+            aiServiceProvider.overrideWith((ref) => _CountingAiService(ref)),
+          ],
+        );
+        addTearDown(container.dispose);
+
+        await tester.pumpWidget(
+          UncontrolledProviderScope(
+            container: container,
+            child: MaterialApp(
+              theme: SpTheme.light(),
+              home: Scaffold(
+                body: Consumer(
+                  builder: (context, ref, _) => FilledButton(
+                    onPressed: () =>
+                        exportBookPdfWithRecovery(context, ref, book),
+                    child: const Text('Export'),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.text('Export'));
+        // Allow the 40ms artwork download timeout to fire and dismiss progress.
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 120)),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.byType(CircularProgressIndicator), findsNothing);
+        expect(find.text("Some Artwork Couldn't Load"), findsOneWidget);
+        expect(find.text('Retry'), findsOneWidget);
+        expect(find.text('Export Text-Only'), findsOneWidget);
+        expect(stalledRequests, 1);
+        expect(successfulRequests, 1);
+
+        await tester.tap(find.text('Retry'));
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 120)),
+        );
+        await tester.pumpAndSettle();
+        expect(find.text("Some Artwork Couldn't Load"), findsOneWidget);
+        expect(stalledRequests, 2);
+        expect(successfulRequests, 1);
+
+        // User can immediately recover via Export Text-Only without waiting on
+        // the stalled illustration again while still keeping cached artwork.
+        await tester.tap(find.text('Export Text-Only'));
+        await tester.pumpAndSettle();
+
+        expect(find.text('8×8" Book PDF Ready'), findsOneWidget);
+        await tester.tap(find.text('Save or Share Full-Color PDF'));
+        await tester.pumpAndSettle();
+        expect(presentCalls, 1);
+        expect(stalledRequests, 2);
+        expect(successfulRequests, 1);
+        expect(_extractPdfRgbImageWidths(exportedBytes!), [900]);
+      },
+    );
+
+    test(
+      'stalled fallback GET after refreshing an expired signed URL also times out into PdfArtworkLoadException',
+      () async {
+        PdfService.artworkDownloadTimeoutForTest = const Duration(
+          milliseconds: 40,
+        );
+        var getCalls = 0;
+        PdfService.httpClientFactoryForTest = () => MockClient((req) {
+          getCalls++;
+          if (req.url.toString().contains('stale')) {
+            return Future.value(http.Response('Expired', 403));
+          }
+          // Fresh URL GET hangs forever.
+          return Completer<http.Response>().future;
+        });
+
+        final container = ProviderContainer(
+          overrides: [
+            sharedPrefsProvider.overrideWithValue(prefs),
+            isRemoteModeProvider.overrideWithValue(false),
+            aiServiceProvider.overrideWith(
+              (ref) => _CountingAiService(ref)
+                ..resolvedUrlOverride = 'https://cdn.example.test/fresh-hang.png',
+            ),
+          ],
+        );
+        addTearDown(container.dispose);
+
+        final book = Book(
+          id: 'b-stalled-retry',
+          title: 'Stalled Retry Book',
+          storyIdea: 'Second GET stalls.',
+          artStyleId: 'watercolor',
+          ageBand: AgeBand.ages8to10,
+          authors: const [
+            BookAuthor(childId: 'c1', nickname: 'Maya', avatarKey: 'dragon'),
+          ],
+          pages: const [
+            StoryPage(
+              id: 'p1',
+              authorChildId: 'c1',
+              pageNumber: 1,
+              text: 'The kite floated high.',
+              moderatedText: 'The kite floated high.',
+              imagePath: 'books/b-stalled-retry/pages/p1.png',
+              imageRef: 'https://cdn.example.test/stale.png',
+            ),
+          ],
+          createdAt: DateTime(2026, 12, 1),
+          updatedAt: DateTime(2026, 12, 1),
+        );
+
+        await expectLater(
+          () => PdfService.buildBookPdf(
+            book,
+            aiService: container.read(aiServiceProvider),
+          ),
+          throwsA(
+            isA<PdfArtworkLoadException>().having(
+              (e) => e.missingLabels,
+              'missingLabels',
+              containsAll(['Cover', 'Page 1']),
+            ),
+          ),
+        );
+        expect(getCalls, 2);
+      },
+    );
+
+    test(
+      'verifyBookForSharing scopes dedupe to book content and rejects stale approval after mid-check edit',
+      () async {
+        late _CountingAiService ai;
+        final gate = Completer<void>();
+        final book = Book(
+          id: 'b-edit-race',
+          title: 'Original Safe Title',
+          storyIdea: 'A sunny walk in the park.',
+          artStyleId: 'watercolor',
+          ageBand: AgeBand.ages8to10,
+          authors: const [
+            BookAuthor(childId: 'c1', nickname: 'Maya', avatarKey: 'dragon'),
+          ],
+          pages: const [
+            StoryPage(
+              id: 'p1',
+              authorChildId: 'c1',
+              pageNumber: 1,
+              text: 'The duck splashed in the puddle.',
+              moderatedText: 'The duck splashed in the puddle.',
+            ),
+          ],
+          createdAt: DateTime(2026, 12, 1),
+          updatedAt: DateTime(2026, 12, 1),
+        );
+        await LocalStore(prefs).writeBooks([book.toJson()]);
+
+        final container = ProviderContainer(
+          overrides: [
+            sharedPrefsProvider.overrideWithValue(prefs),
+            isRemoteModeProvider.overrideWithValue(false),
+            aiServiceProvider.overrideWith((ref) {
+              ai = _CountingAiService(ref)..moderateGate = gate;
+              return ai;
+            }),
+          ],
+        );
+        addTearDown(container.dispose);
+
+        final notifier = container.read(libraryProvider.notifier);
+
+        // Start verification on original title.
+        final staleCheck = notifier.verifyBookForSharing(book.id);
+        await Future<void>.delayed(Duration.zero);
+        expect(ai.moderateCalls, 1);
+
+        // Edit the title mid-check, then start a second verification.
+        notifier.rename(book.id, 'Updated Title Mid-Check');
+        final freshCheck = notifier.verifyBookForSharing(book.id);
+        await Future<void>.delayed(Duration.zero);
+        // Must NOT reuse the stale in-flight verification for the old title.
+        expect(ai.moderateCalls, 2);
+
+        gate.complete();
+        final results = await Future.wait([staleCheck, freshCheck]);
+        // Stale check detects the content changed mid-check; fresh check passes.
+        expect(results[0], isNotNull);
+        expect(results[1], isNull);
       },
     );
   });
@@ -743,6 +1673,8 @@ void main() {
           scrollable: listScrollable,
         );
         expect(find.text('Revoke Parental Consent'), findsOneWidget);
+        await tester.ensureVisible(find.text('Revoke Parental Consent'));
+        await tester.pumpAndSettle();
 
         await tester.tap(find.text('Revoke Parental Consent'));
         await tester.pumpAndSettle();
@@ -1121,7 +2053,7 @@ void main() {
 
   group('Read-aloud narration playback & BookReaderScreen controls', () {
     testWidgets(
-      'sample book speaks via narration channel, toggles to Stop while playing, and resets on completion',
+      'read-aloud toggle stays ON across pages, auto-reads on page settle, keeps Read again visible without scrolling, and silences when turned OFF',
       variant: TargetPlatformVariant.only(TargetPlatform.iOS),
       (tester) async {
         const channel = MethodChannel('app.bookfort/narration');
@@ -1156,27 +2088,31 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        // Advance from cover (slide 0) to page 1 (slide 1).
+        // Audio toggle starts OFF and is visible even on the Front Cover.
+        expect(find.byTooltip('Turn On Read Aloud'), findsOneWidget);
+
+        // Advance from cover (slide 0) to page 1 (slide 1) while OFF -> silent.
         await tester.tap(find.text('Next Page'));
         await tester.pumpAndSettle();
+        expect(calls.where((c) => c.method == 'playWav'), isEmpty);
 
-        expect(find.byTooltip('Read This Page Aloud'), findsOneWidget);
-        await tester.tap(find.byTooltip('Read This Page Aloud'));
+        // Turn Read Aloud ON on Page 1 -> plays Page 1 immediately.
+        await tester.tap(find.byTooltip('Turn On Read Aloud'));
         await tester.pumpAndSettle();
 
         expect(
-          calls.any(
+          calls.where(
             (c) =>
                 c.method == 'playWav' &&
                 (c.arguments as Map)['ext'] == '.m4a' &&
                 ((c.arguments as Map)['bytes'] as Uint8List).isNotEmpty,
           ),
-          isTrue,
+          hasLength(1),
         );
         expect(container.read(narrationServiceProvider).isPlaying.value, isTrue);
-        expect(find.byTooltip('Stop Reading Aloud'), findsOneWidget);
+        expect(find.byTooltip('Turn Off Read Aloud'), findsOneWidget);
 
-        // Simulate native completion callback -> icon resets to speaker.
+        // Native completion callback -> toggle STAYS ON and offers fixed "Read again".
         const codec = StandardMethodCodec();
         await TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
             .handlePlatformMessage(
@@ -1189,25 +2125,517 @@ void main() {
           container.read(narrationServiceProvider).isPlaying.value,
           isFalse,
         );
-        expect(find.byTooltip('Read This Page Aloud'), findsOneWidget);
+        expect(find.byTooltip('Turn Off Read Aloud'), findsOneWidget);
+        final replayFinder = find.text('Read again');
+        expect(replayFinder, findsOneWidget);
+        // Must be visible and tappable at default viewport without scrolling!
+        final replayRect = tester.getRect(replayFinder);
+        expect(replayRect.bottom, lessThanOrEqualTo(600));
 
-        // Tap again to start, then tap Stop to stop playback cleanly.
-        await tester.tap(find.byTooltip('Read This Page Aloud'));
+        // Tapping "Read again" replays Page 1 while keeping toggle ON.
+        await tester.tap(replayFinder);
         await tester.pumpAndSettle();
-        expect(find.byTooltip('Stop Reading Aloud'), findsOneWidget);
+        expect(calls.where((c) => c.method == 'playWav'), hasLength(2));
+        expect(container.read(narrationServiceProvider).isPlaying.value, isTrue);
 
-        final stopCountBefore = calls.where((c) => c.method == 'stop').length;
-        await tester.tap(find.byTooltip('Stop Reading Aloud'));
+        // Turning to Page 2 stops Page 1 immediately and waits for settle before speaking.
+        final stopCountBeforeTurn = calls.where((c) => c.method == 'stop').length;
+        await tester.tap(find.text('Next Page'));
+        await tester.pump(const Duration(milliseconds: 50));
+        expect(
+          calls.where((c) => c.method == 'stop').length,
+          greaterThan(stopCountBeforeTurn),
+        );
+        // Not yet spoken while the page flip is still mid-animation:
+        expect(calls.where((c) => c.method == 'playWav'), hasLength(2));
+
+        // Rapidly advance to Page 3 mid-flip -> Page 2 never settles and is skipped;
+        // only settled Page 3 is narrated once!
+        await tester.tap(find.text('Next Page'));
+        await tester.pumpAndSettle();
+        expect(find.text('Page 3 of ${sampleBook.pages.length}'), findsOneWidget);
+        expect(calls.where((c) => c.method == 'playWav'), hasLength(3));
+        expect(container.read(narrationServiceProvider).isPlaying.value, isTrue);
+
+        // Full-width 100% swipe advances visibly AND updates page counter + narrates Page 4!
+        await tester.drag(
+          find.byType(BookPageFlipView),
+          const Offset(-780, 0),
+        );
+        await tester.pumpAndSettle();
+        expect(find.text('Page 4 of ${sampleBook.pages.length}'), findsOneWidget);
+        expect(calls.where((c) => c.method == 'playWav'), hasLength(4));
+        expect(container.read(narrationServiceProvider).isPlaying.value, isTrue);
+
+        // Turn Read Aloud OFF -> stops playback and next page stays silent.
+        final stopCountBeforeOff = calls.where((c) => c.method == 'stop').length;
+        await tester.tap(find.byTooltip('Turn Off Read Aloud'));
         await tester.pumpAndSettle();
         expect(
           calls.where((c) => c.method == 'stop').length,
-          greaterThan(stopCountBefore),
+          greaterThan(stopCountBeforeOff),
         );
         expect(
           container.read(narrationServiceProvider).isPlaying.value,
           isFalse,
         );
-        expect(find.byTooltip('Read This Page Aloud'), findsOneWidget);
+        expect(find.byTooltip('Turn On Read Aloud'), findsOneWidget);
+
+        await tester.tap(find.text('Next Page'));
+        await tester.pumpAndSettle();
+        expect(calls.where((c) => c.method == 'playWav'), hasLength(4));
+      },
+    );
+
+    testWidgets(
+      'replay control stays visible without scrolling on short phones with long story text',
+      variant: TargetPlatformVariant.only(TargetPlatform.iOS),
+      (tester) async {
+        tester.view.physicalSize = const Size(390, 600);
+        tester.view.devicePixelRatio = 1;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+
+        const channel = MethodChannel('app.bookfort/narration');
+        final calls = <MethodCall>[];
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(channel, (call) async {
+              calls.add(call);
+              return null;
+            });
+        addTearDown(() {
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+              .setMockMethodCallHandler(channel, null);
+        });
+
+        final container = ProviderContainer(
+          overrides: [sharedPrefsProvider.overrideWithValue(prefs)],
+        );
+        addTearDown(container.dispose);
+
+        final kids = container.read(childrenProvider);
+        final notifier = container.read(libraryProvider.notifier);
+        final book = notifier.createBook(
+          title: 'Very Long Tale',
+          storyIdea: 'Long page text.',
+          artStyleId: 'watercolor',
+          ageBand: AgeBand.ages8to10,
+          authors: [kids.first],
+          turnMode: TurnMode.solo,
+        );
+        final longText = List.generate(
+          60,
+          (i) => 'Pip flew over sparkling mountain number ${i + 1}.',
+        ).join(' ');
+        notifier.updatePageText(book.id, book.pages.first.id, longText);
+
+        await tester.pumpWidget(
+          UncontrolledProviderScope(
+            container: container,
+            child: MaterialApp(
+              theme: SpTheme.light(),
+              home: BookReaderScreen(bookId: book.id),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.text('Next'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byTooltip('Turn On Read Aloud'));
+        await tester.pumpAndSettle();
+
+        const codec = StandardMethodCodec();
+        await TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .handlePlatformMessage(
+              channel.name,
+              codec.encodeMethodCall(const MethodCall('onPlaybackComplete')),
+              (_) {},
+            );
+        await tester.pumpAndSettle();
+
+        final replayFinder = find.text('Read again');
+        expect(replayFinder, findsOneWidget);
+        expect(tester.getRect(replayFinder).bottom, lessThanOrEqualTo(600));
+        await tester.tap(replayFinder);
+        await tester.pumpAndSettle();
+        expect(calls.where((c) => c.method == 'speakFallback'), hasLength(2));
+      },
+    );
+
+    testWidgets(
+      'auto-read stays silent on blank pages without showing an error toast',
+      variant: TargetPlatformVariant.only(TargetPlatform.iOS),
+      (tester) async {
+        const channel = MethodChannel('app.bookfort/narration');
+        final calls = <MethodCall>[];
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(channel, (call) async {
+              calls.add(call);
+              return null;
+            });
+        addTearDown(() {
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+              .setMockMethodCallHandler(channel, null);
+        });
+
+        final container = ProviderContainer(
+          overrides: [sharedPrefsProvider.overrideWithValue(prefs)],
+        );
+        addTearDown(container.dispose);
+
+        final kids = container.read(childrenProvider);
+        final book = container
+            .read(libraryProvider.notifier)
+            .createBook(
+              title: 'Quiet Draft',
+              storyIdea: 'Testing blank pages.',
+              artStyleId: 'watercolor',
+              ageBand: AgeBand.ages8to10,
+              authors: [kids.first],
+              turnMode: TurnMode.solo,
+            );
+
+        await tester.pumpWidget(
+          UncontrolledProviderScope(
+            container: container,
+            child: MaterialApp(
+              theme: SpTheme.light(),
+              home: BookReaderScreen(bookId: book.id),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        // Turn Read Aloud ON from the cover, then flip to blank Page 1.
+        await tester.tap(find.byTooltip('Turn On Read Aloud'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Next Page'));
+        await tester.pumpAndSettle();
+
+        expect(calls.where((c) => c.method == 'playWav'), isEmpty);
+        expect(calls.where((c) => c.method == 'speakFallback'), isEmpty);
+        expect(find.byType(SnackBar), findsNothing);
+        expect(find.text('Read again'), findsNothing);
+      },
+    );
+
+    testWidgets(
+      'BookPageFlipView handles full-width 100% swipes, settled events, widget reuse across frames, and Reduce Motion',
+      (tester) async {
+        tester.view.physicalSize = const Size(1024, 768);
+        tester.view.devicePixelRatio = 1;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+
+        final controller = BookPageFlipController();
+        addTearDown(controller.dispose);
+        final changed = <int>[];
+        final settled = <int>[];
+        var itemBuilds = 0;
+
+        Widget buildHarness({
+          bool twoPageSpread = true,
+          bool disableAnimations = false,
+        }) {
+          return MaterialApp(
+            theme: SpTheme.light(),
+            home: MediaQuery(
+              data: MediaQueryData(
+                size: const Size(1024, 768),
+                disableAnimations: disableAnimations,
+              ),
+              child: Scaffold(
+                body: BookPageFlipView(
+                  controller: controller,
+                  itemCount: 3,
+                  twoPageSpread: twoPageSpread,
+                  onPageChanged: changed.add,
+                  onPageSettled: settled.add,
+                  itemBuilder: (context, index) {
+                    itemBuilds++;
+                    return Center(
+                      child: BookPageSurface(
+                        kind: twoPageSpread
+                            ? BookSurfaceKind.twoPageSpread
+                            : BookSurfaceKind.singlePage,
+                        leftStackDepth: index,
+                        rightStackDepth: 2 - index,
+                        child: Text('Spread $index'),
+                      ),
+                    );
+                  },
+                ),
+              ),
+            ),
+          );
+        }
+
+        await tester.pumpWidget(buildHarness(twoPageSpread: true));
+        await tester.pumpAndSettle();
+        expect(find.text('Spread 0'), findsOneWidget);
+
+        // 1. Small partial drag cancels back to Spread 0 without firing events.
+        await tester.drag(find.byType(BookPageFlipView), const Offset(-60, 0));
+        await tester.pumpAndSettle();
+        expect(changed, isEmpty);
+        expect(settled, isEmpty);
+        expect(controller.page, 0);
+        expect(find.text('Spread 0'), findsOneWidget);
+
+        // 2. Full-width 100% swipe (exceeding dragSpan = 72% of 1024 = 737px)
+        //    must still commit controller.page and fire onPageChanged + onPageSettled ONCE!
+        final fullSwipe = await tester.startGesture(const Offset(960, 380));
+        await fullSwipe.moveBy(const Offset(-400, 0));
+        await tester.pump();
+        expect(find.byType(Transform), findsAtLeastNWidgets(1));
+        await fullSwipe.moveBy(const Offset(-500, 0));
+        await tester.pump();
+        // Still dragging: should not have prematurely cleared or emitted yet.
+        expect(changed, isEmpty);
+        await fullSwipe.up();
+        await tester.pumpAndSettle();
+        expect(controller.page, 1);
+        expect(changed, [1]);
+        expect(settled, [1]);
+        expect(find.text('Spread 1'), findsOneWidget);
+        expect(tester.takeException(), isNull);
+
+        // 3. Landscape button turn reuses outgoing & incoming slides across all
+        //    animation frames instead of rebuilding 3× per frame.
+        itemBuilds = 0;
+        final landscapeTurn = controller.nextPage();
+        for (var i = 0; i < 12; i++) {
+          await tester.pump(const Duration(milliseconds: 30));
+        }
+        // Only 2 slide builds (from + to) across all 12 mid-flip frames!
+        expect(itemBuilds, 2);
+        await tester.pumpAndSettle();
+        await landscapeTurn;
+        expect(controller.page, 2);
+        expect(changed, [1, 2]);
+        expect(settled, [1, 2]);
+        expect(find.text('Spread 2'), findsOneWidget);
+
+        // 4. Portrait single-page flip mid-animation renders cleanly.
+        await tester.pumpWidget(buildHarness(twoPageSpread: false));
+        await tester.pumpAndSettle();
+        final portraitTurn = controller.previousPage();
+        await tester.pump(const Duration(milliseconds: 180));
+        expect(find.byType(Transform), findsAtLeastNWidgets(1));
+        await tester.pumpAndSettle();
+        await portraitTurn;
+        expect(controller.page, 1);
+        expect(changed, [1, 2, 1]);
+        expect(settled, [1, 2, 1]);
+        expect(find.text('Spread 1'), findsOneWidget);
+        expect(tester.takeException(), isNull);
+
+        // 5. Reduce Motion falls back to cross-fade and emits settled when done.
+        await tester.pumpWidget(
+          buildHarness(twoPageSpread: true, disableAnimations: true),
+        );
+        await tester.pumpAndSettle();
+        final reduceMotionTurn = controller.previousPage();
+        await tester.pump(const Duration(milliseconds: 60));
+        expect(find.byType(Opacity), findsAtLeastNWidgets(2));
+        await tester.pumpAndSettle();
+        await reduceMotionTurn;
+        expect(controller.page, 0);
+        expect(changed, [1, 2, 1, 0]);
+        expect(settled, [1, 2, 1, 0]);
+        expect(find.text('Spread 0'), findsOneWidget);
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    test(
+      'canceled playWav throwing PlatformException never starts speakFallback or clobbers newer playback',
+      () async {
+        const channel = MethodChannel('app.bookfort/narration');
+        final firstPlayStarted = Completer<void>();
+        final firstPlayGate = Completer<void>();
+        var playCalls = 0;
+        var fallbackCalls = 0;
+
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(channel, (call) async {
+              if (call.method == 'playWav') {
+                playCalls++;
+                if (playCalls == 1) {
+                  if (!firstPlayStarted.isCompleted) {
+                    firstPlayStarted.complete();
+                  }
+                  await firstPlayGate.future;
+                  throw PlatformException(
+                    code: 'decode_failed',
+                    message: 'late failure after stop',
+                  );
+                }
+                return null;
+              }
+              if (call.method == 'speakFallback') {
+                fallbackCalls++;
+                return null;
+              }
+              return null;
+            });
+        addTearDown(() {
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+              .setMockMethodCallHandler(channel, null);
+        });
+
+        final container = ProviderContainer(
+          overrides: [sharedPrefsProvider.overrideWithValue(prefs)],
+        );
+        addTearDown(container.dispose);
+
+        final sampleBook = container.read(libraryProvider).first;
+        final page1 = sampleBook.pages[0];
+        final page2 = sampleBook.pages[1];
+        final narration = container.read(narrationServiceProvider);
+
+        // Start Page 1 playback (blocks inside playWav).
+        final firstFuture = narration.speakPage(
+          bookId: sampleBook.id,
+          pageId: page1.id,
+          text: page1.text,
+          ageBand: sampleBook.ageBand,
+        );
+
+        await firstPlayStarted.future;
+        expect(playCalls, 1);
+        await narration.stop();
+
+        // Now complete the canceled first playWav with PlatformException.
+        firstPlayGate.complete();
+        final firstErr = await firstFuture;
+        expect(firstErr, isNull);
+        expect(fallbackCalls, 0);
+        expect(narration.isPlaying.value, isFalse);
+
+        // Also verify a newer playback starting before the old one fails keeps isPlaying == true.
+        final secondPlayStarted = Completer<void>();
+        final secondPlayGate = Completer<void>();
+        playCalls = 0;
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(channel, (call) async {
+              if (call.method == 'playWav') {
+                playCalls++;
+                if (playCalls == 1) {
+                  if (!secondPlayStarted.isCompleted) {
+                    secondPlayStarted.complete();
+                  }
+                  await secondPlayGate.future;
+                  throw PlatformException(
+                    code: 'decode_failed',
+                    message: 'old request failed',
+                  );
+                }
+                return null;
+              }
+              if (call.method == 'speakFallback') {
+                fallbackCalls++;
+                return null;
+              }
+              return null;
+            });
+
+        final oldReq = narration.speakPage(
+          bookId: sampleBook.id,
+          pageId: page1.id,
+          text: page1.text,
+          ageBand: sampleBook.ageBand,
+        );
+        await secondPlayStarted.future;
+
+        // Newer request starts and succeeds while oldReq is still pending.
+        final newErr = await narration.speakPage(
+          bookId: sampleBook.id,
+          pageId: page2.id,
+          text: page2.text,
+          ageBand: sampleBook.ageBand,
+        );
+        expect(newErr, isNull);
+        expect(narration.isPlaying.value, isTrue);
+
+        // Late failure from oldReq must not start fallback OR clear isPlaying!
+        secondPlayGate.complete();
+        expect(await oldReq, isNull);
+        expect(fallbackCalls, 0);
+        expect(narration.isPlaying.value, isTrue);
+      },
+    );
+
+    test(
+      'NarrationService shares a single in-flight cloud request across speakPage, prefetchPage, and quick replay',
+      () async {
+        const channel = MethodChannel('app.bookfort/narration');
+        final playCalls = <MethodCall>[];
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(channel, (call) async {
+              if (call.method == 'playWav') playCalls.add(call);
+              return null;
+            });
+        addTearDown(() {
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+              .setMockMethodCallHandler(channel, null);
+        });
+
+        final cloudGate = Completer<Map<String, dynamic>>();
+        var cloudCalls = 0;
+        NarrationService.cloudNarrateInvokerForTest = (body) {
+          cloudCalls++;
+          return cloudGate.future;
+        };
+
+        final container = ProviderContainer(
+          overrides: [sharedPrefsProvider.overrideWithValue(prefs)],
+        );
+        addTearDown(container.dispose);
+
+        final narration = container.read(narrationServiceProvider);
+        const bookId = '11111111-1111-1111-1111-111111111111';
+        const pageId = '22222222-2222-2222-2222-222222222222';
+        const text = 'The purple dragon sailed across the starry sea.';
+
+        // 1. Start speakPage (in-flight cloud request).
+        final firstSpeak = narration.speakPage(
+          bookId: bookId,
+          pageId: pageId,
+          text: text,
+          ageBand: AgeBand.ages8to10,
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+        expect(cloudCalls, 1);
+
+        // 2. Concurrent prefetchPage AND quick replay speakPage must join the
+        //    same in-flight request rather than firing extra cloud requests!
+        final prefetchFuture = narration.prefetchPage(
+          bookId: bookId,
+          pageId: pageId,
+          text: text,
+          ageBand: AgeBand.ages8to10,
+        );
+        final replaySpeak = narration.speakPage(
+          bookId: bookId,
+          pageId: pageId,
+          text: text,
+          ageBand: AgeBand.ages8to10,
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+        expect(cloudCalls, 1);
+
+        // Complete the single cloud response -> only the latest request plays!
+        cloudGate.complete({
+          'audio_base64': base64Encode(Uint8List.fromList([1, 2, 3, 4])),
+        });
+        expect(await firstSpeak, isNull);
+        await prefetchFuture;
+        expect(await replaySpeak, isNull);
+        expect(cloudCalls, 1);
+        expect(playCalls, hasLength(1));
+        expect(narration.isPlaying.value, isTrue);
       },
     );
 
@@ -1309,7 +2737,7 @@ void main() {
         expect(imageRect.bottom, lessThanOrEqualTo(768));
         expect(tester.takeException(), isNull);
 
-        // 2. SampleBookPreviewSheet (pre-sign-in) on 1024x768 iPad landscape + speaker button!
+        // 2. SampleBookPreviewSheet (pre-sign-in) on 1024x768 iPad landscape + Read Aloud toggle!
         await tester.pumpWidget(
           UncontrolledProviderScope(
             container: container,
@@ -1339,18 +2767,230 @@ void main() {
         expect(previewTextRect.bottom, lessThanOrEqualTo(768));
         expect(previewImageRect.bottom, lessThanOrEqualTo(768));
 
-        // Pre-sign-in preview includes the speaker button and plays bundled Gemini audio.
-        expect(find.byTooltip('Read This Page Aloud'), findsOneWidget);
-        await tester.tap(find.byTooltip('Read This Page Aloud'));
+        // Pre-sign-in preview includes the Read Aloud toggle and auto-reads next page.
+        expect(find.byTooltip('Turn On Read Aloud'), findsOneWidget);
+        await tester.tap(find.byTooltip('Turn On Read Aloud'));
         await tester.pumpAndSettle();
         expect(
-          previewCalls.any(
+          previewCalls.where(
             (c) => c.method == 'playWav' && (c.arguments as Map)['ext'] == '.m4a',
           ),
-          isTrue,
+          hasLength(1),
         );
-        expect(find.byTooltip('Stop Reading Aloud'), findsOneWidget);
+        expect(find.byTooltip('Turn Off Read Aloud'), findsOneWidget);
+
+        // Turning to Page 2 in preview auto-reads Page 2 on settle.
+        await tester.tap(find.text('Next'));
+        await tester.pumpAndSettle();
+        expect(
+          previewCalls.where(
+            (c) => c.method == 'playWav' && (c.arguments as Map)['ext'] == '.m4a',
+          ),
+          hasLength(2),
+        );
         expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      'enabling Read Aloud mid-turn defers playback until settle in both BookReaderScreen and SampleBookPreviewSheet',
+      variant: TargetPlatformVariant.only(TargetPlatform.iOS),
+      (tester) async {
+        const channel = MethodChannel('app.bookfort/narration');
+        final calls = <MethodCall>[];
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(channel, (call) async {
+              calls.add(call);
+              return null;
+            });
+        addTearDown(() {
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+              .setMockMethodCallHandler(channel, null);
+        });
+
+        final container = ProviderContainer(
+          overrides: [sharedPrefsProvider.overrideWithValue(prefs)],
+        );
+        addTearDown(container.dispose);
+
+        final sampleBook = container.read(libraryProvider).first;
+
+        // 1. BookReaderScreen: tap Next Page, then enable Read Aloud mid-turn.
+        await tester.pumpWidget(
+          UncontrolledProviderScope(
+            container: container,
+            child: MaterialApp(
+              theme: SpTheme.light(),
+              home: BookReaderScreen(bookId: sampleBook.id),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.text('Next Page'));
+        await tester.pump(const Duration(milliseconds: 100));
+        await tester.tap(find.byTooltip('Turn On Read Aloud'));
+        await tester.pump(const Duration(milliseconds: 50));
+
+        // Still mid-turn: no playback before the page settles!
+        expect(calls.where((c) => c.method == 'playWav'), isEmpty);
+
+        // Once the turn settles, Page 1 plays exactly ONCE.
+        await tester.pumpAndSettle();
+        expect(calls.where((c) => c.method == 'playWav'), hasLength(1));
+
+        // 2. SampleBookPreviewSheet: tap Next, then enable Read Aloud mid-turn.
+        calls.clear();
+        await tester.pumpWidget(
+          UncontrolledProviderScope(
+            container: container,
+            child: MaterialApp(
+              theme: SpTheme.light(),
+              home: Scaffold(
+                body: Builder(
+                  builder: (ctx) => FilledButton(
+                    onPressed: () => showSampleBookPreviewSheet(ctx),
+                    child: const Text('Open Preview'),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.text('Open Preview'));
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.text('Next'));
+        await tester.pump(const Duration(milliseconds: 100));
+        await tester.tap(find.byTooltip('Turn On Read Aloud'));
+        await tester.pump(const Duration(milliseconds: 50));
+
+        // Still mid-turn: no playback before Page 2 settles!
+        expect(calls.where((c) => c.method == 'playWav'), isEmpty);
+
+        await tester.pumpAndSettle();
+        expect(calls.where((c) => c.method == 'playWav'), hasLength(1));
+      },
+    );
+
+    testWidgets(
+      'BookPageFlipView notifies reader after the frame when itemCount shrinks past current page',
+      (tester) async {
+        final controller = BookPageFlipController();
+        addTearDown(controller.dispose);
+        var count = 4;
+        var activeIndex = 0;
+        late StateSetter rebuildParent;
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: SpTheme.light(),
+            home: StatefulBuilder(
+              builder: (context, setState) {
+                rebuildParent = setState;
+                return Scaffold(
+                  body: Column(
+                    children: [
+                      Text('Active: $activeIndex'),
+                      Expanded(
+                        child: BookPageFlipView(
+                          controller: controller,
+                          itemCount: count,
+                          onPageChanged: (i) => setState(() => activeIndex = i),
+                          itemBuilder: (_, index) =>
+                              Center(child: Text('Slide $index')),
+                        ),
+                      ),
+                    ],
+                  ),
+                );
+              },
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        // Jump to the last slide (index 3 of 4).
+        controller.jumpToPage(3);
+        await tester.pumpAndSettle();
+        expect(activeIndex, 3);
+        expect(find.text('Slide 3'), findsOneWidget);
+
+        // Shrink itemCount from 4 -> 2 while on slide 3: must not call setState during build!
+        rebuildParent(() => count = 2);
+        await tester.pump();
+        expect(tester.takeException(), isNull);
+        await tester.pumpAndSettle();
+
+        expect(tester.takeException(), isNull);
+        expect(controller.page, 1);
+        expect(activeIndex, 1);
+        expect(find.text('Active: 1'), findsOneWidget);
+        expect(find.text('Slide 1'), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'BookPageFlipView cancels an uncommitted swipe cleanly when its target page disappears',
+      (tester) async {
+        final controller = BookPageFlipController();
+        addTearDown(controller.dispose);
+        var pages = ['Page 0', 'Page 1', 'Page 2'];
+        final changed = <int>[];
+        final settled = <int>[];
+        late StateSetter rebuildParent;
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: SpTheme.light(),
+            home: StatefulBuilder(
+              builder: (context, setState) {
+                rebuildParent = setState;
+                return Scaffold(
+                  body: BookPageFlipView(
+                    controller: controller,
+                    itemCount: pages.length,
+                    onPageChanged: changed.add,
+                    onPageSettled: settled.add,
+                    // Indexing directly into `pages` guarantees any out-of-range
+                    // build immediately throws a RangeError.
+                    itemBuilder: (_, index) => Center(child: Text(pages[index])),
+                  ),
+                );
+              },
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        // Start on Page 1 of [Page 0, Page 1, Page 2].
+        controller.jumpToPage(1);
+        await tester.pumpAndSettle();
+        changed.clear();
+        settled.clear();
+
+        // Begin an uncommitted swipe from Page 1 toward Page 2 (index 2).
+        final drag = await tester.startGesture(const Offset(600, 300));
+        await drag.moveBy(const Offset(-220, 0));
+        await tester.pump();
+        expect(find.text('Page 2'), findsOneWidget);
+
+        // Remove Page 2 while the swipe is still active!
+        rebuildParent(() => pages = ['Page 0', 'Page 1']);
+        await tester.pump();
+        expect(tester.takeException(), isNull);
+
+        // Release the drag: must stay cleanly on Page 1 with no RangeError or
+        // spurious page change events.
+        await drag.up();
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+        expect(controller.page, 1);
+        expect(changed, isEmpty);
+        expect(settled, isEmpty);
+        expect(find.text('Page 1'), findsOneWidget);
       },
     );
   });

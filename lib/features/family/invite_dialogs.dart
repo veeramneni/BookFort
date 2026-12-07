@@ -1,3 +1,4 @@
+import 'package:bookfort/core/sharing_guard.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -15,6 +16,10 @@ Future<void> showInviteFriendDialog(
   required Book book,
   required String inviterChildId,
 }) async {
+  if (!await confirmParentSharing(context, ref, 'invite another family') ||
+      !context.mounted) {
+    return;
+  }
   await showDialog<void>(
     context: context,
     builder: (_) => _InviteFriendDialog(
@@ -173,8 +178,7 @@ class _InviteFriendDialogState extends State<_InviteFriendDialog> {
                   label: const Text('Enable Friend Collaboration Consent'),
                 ),
               ],
-            ]
-            else if (_code != null) ...[
+            ] else if (_code != null) ...[
               Container(
                 padding: const EdgeInsets.symmetric(
                   horizontal: 20,
@@ -388,6 +392,10 @@ Future<void> showJoinFriendBookDialog(
   WidgetRef ref, {
   required List<ChildProfile> children,
 }) async {
+  if (!await confirmParentSharing(context, ref, 'join a shared book') ||
+      !context.mounted) {
+    return;
+  }
   await showDialog<void>(
     context: context,
     builder: (_) => _JoinFriendBookDialog(ref: ref, children: children),
@@ -542,10 +550,7 @@ class _JoinFriendBookDialogState extends State<_JoinFriendBookDialog> {
                         style: t.bodySmall,
                       ),
                       const SizedBox(height: 4),
-                      Text(
-                        '${_preview!['book_title']}',
-                        style: t.titleLarge,
-                      ),
+                      Text('${_preview!['book_title']}', style: t.titleLarge),
                       const SizedBox(height: 6),
                       Pill(
                         label: artStyleById(

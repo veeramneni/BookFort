@@ -37,7 +37,6 @@ void main() {
       expect(AgeBand.fromCode('8-10'), AgeBand.ages8to10);
       expect(AgeBand.fromCode('11-13'), AgeBand.ages11to13);
       expect(AgeBand.fromCode('unknown'), AgeBand.defaultBand);
-      expect(kMaxMainPagesPerBook, greaterThanOrEqualTo(12));
     });
   });
 

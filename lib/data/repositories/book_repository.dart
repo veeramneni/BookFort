@@ -23,6 +23,10 @@ class BookRepository {
     // so `pin_hash` / `parent_id` / `age_band` are never exposed across
     // families. Only call the minimal display-profile RPC when a book has a
     // member whose `children` join was filtered out by RLS.
+    final allBookIds = <String>[
+      for (final r in rows)
+        if (r['id'] is String) r['id'] as String,
+    ];
     final bookIdsMissingAuthor = <String>[];
     for (final r in rows) {
       final hasUnresolved = _rows(
@@ -33,15 +37,43 @@ class BookRepository {
       }
     }
 
-    var coauthorProfiles = const <String, Map<String, dynamic>>{};
-    if (bookIdsMissingAuthor.isNotEmpty) {
-      coauthorProfiles = await _fetchCoauthorProfiles(bookIdsMissingAuthor);
-    }
+    final (coauthorProfiles, bookPageLimits) = await (
+      bookIdsMissingAuthor.isNotEmpty
+          ? _fetchCoauthorProfiles(bookIdsMissingAuthor)
+          : Future.value(const <String, Map<String, dynamic>>{}),
+      allBookIds.isNotEmpty
+          ? _fetchBookPageLimits(allBookIds)
+          : Future.value(const <String, int?>{}),
+    ).wait;
 
     return [
       for (final r in rows)
-        bookFromRow(r, coauthorProfiles: coauthorProfiles),
+        bookFromRow(
+          r,
+          coauthorProfiles: coauthorProfiles,
+          bookPageLimits: bookPageLimits,
+        ),
     ];
+  }
+
+  Future<Map<String, int?>> _fetchBookPageLimits(List<String> bookIds) async {
+    try {
+      final res = await _c.rpc<dynamic>(
+        'get_books_effective_limits',
+        params: {'p_book_ids': bookIds},
+      );
+      final out = <String, int?>{};
+      for (final row in _rows(res)) {
+        final bookId = row['book_id'] as String?;
+        if (bookId == null) continue;
+        final rawLimit = row['max_main_pages'];
+        out[bookId] = rawLimit == null ? null : (rawLimit as num).toInt();
+      }
+      return out;
+    } catch (_) {
+      // Gracefully degrade if the app_config migration hasn't been applied yet.
+      return const {};
+    }
   }
 
   Future<Map<String, Map<String, dynamic>>> _fetchCoauthorProfiles(
@@ -104,7 +136,7 @@ class BookRepository {
   }) async {
     final updated = await _c
         .from('pages')
-        .update({'text': page.text, 'page_number': pageNumber})
+        .update({'text': page.text})
         .eq('id', page.id)
         .select('id');
     if (updated.isEmpty) {
@@ -142,7 +174,7 @@ class BookRepository {
     required String bookId,
     required String pageId,
     required String authorChildId,
-    required int position,
+    int? position,
   }) async {
     final res = await _c.rpc<dynamic>(
       'insert_page_at',
@@ -153,7 +185,7 @@ class BookRepository {
         'p_position': position,
       },
     );
-    return (res as num?)?.toInt() ?? position;
+    return (res as num?)?.toInt() ?? position ?? 1;
   }
 
   Future<void> reorderMainPages({
@@ -376,6 +408,7 @@ class BookRepository {
   static Book bookFromRow(
     Map<String, dynamic> r, {
     Map<String, Map<String, dynamic>> coauthorProfiles = const {},
+    Map<String, int?> bookPageLimits = const {},
   }) {
     final members = _rows(r['book_members'])
       ..sort((a, b) {
@@ -463,8 +496,12 @@ class BookRepository {
               ? TurnMode.alternateEndings
               : TurnMode.takeTurns);
 
+    final bookId = r['id'] as String;
+    final hasServerLimit = bookPageLimits.containsKey(bookId);
+    final serverLimit = hasServerLimit ? bookPageLimits[bookId] : null;
+
     return Book(
-      id: r['id'] as String,
+      id: bookId,
       title: r['title'] as String? ?? 'Untitled',
       storyIdea: r['story_idea'] as String? ?? '',
       artStyleId: r['art_style'] as String? ?? 'watercolor',
@@ -479,6 +516,8 @@ class BookRepository {
           : BookStatus.draft,
       createdAt: DateTime.tryParse('${r['created_at']}') ?? DateTime.now(),
       updatedAt: DateTime.tryParse('${r['updated_at']}') ?? DateTime.now(),
+      hasServerMaxMainPages: hasServerLimit,
+      serverMaxMainPages: serverLimit,
     );
   }
 

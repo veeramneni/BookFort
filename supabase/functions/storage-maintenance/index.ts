@@ -73,9 +73,9 @@ async function sweepExpiredAudioInFolder(
 }
 
 /**
- * Scheduled maintenance Edge Function (invoked daily by
- * `.github/workflows/storage_maintenance.yml` or Supabase Cron with
- * `Authorization: Bearer <SERVICE_ROLE_KEY>` or `x-maintenance-secret`):
+ * Scheduled maintenance Edge Function (invoked daily by Supabase Cron via
+ * `public.invoke_storage_maintenance()` using `x-maintenance-secret` or
+ * `Authorization: Bearer <SERVICE_ROLE_KEY>`):
  * 1. Prunes expired rows from `public.ai_rate_limits`.
  * 2. Retries due rows in `public.storage_cleanup_jobs`.
  * 3. Runs a paginated sweep across `book-audio` to remove orphaned book audio
@@ -125,6 +125,24 @@ Deno.serve(async (req) => {
         );
       }
       rateLimitsPruned += pruned;
+      if (pruned < 1000) break;
+    }
+
+    // 1b. Prune expired moderation cache entries (best-effort if migration not yet applied).
+    let moderationCachePruned = 0;
+    for (let round = 0; round < 10; round++) {
+      const { data: pruned, error } = await admin.rpc(
+        'prune_expired_moderation_cache',
+        { p_batch_limit: 1000 },
+      );
+      if (error || typeof pruned !== 'number') {
+        console.warn(
+          '[storage-maintenance] moderation cache prune skipped:',
+          error?.message ?? 'unexpected response',
+        );
+        break;
+      }
+      moderationCachePruned += pruned;
       if (pruned < 1000) break;
     }
 
@@ -217,6 +235,7 @@ Deno.serve(async (req) => {
       JSON.stringify({
         ok: !hadPartialFailure,
         rate_limits_pruned: rateLimitsPruned,
+        moderation_cache_pruned: moderationCachePruned,
         cleanup_jobs_completed: cleanup.completed,
         cleanup_jobs_failed: cleanup.failed,
         cleanup_removed_images: cleanup.removedImages,

@@ -36,8 +36,9 @@ export async function vertexGenerateJson<T>(opts: {
   prompt: string;
   schema: Record<string, unknown>;
   temperature?: number;
+  thinkingLevel?: 'MINIMAL' | 'LOW' | 'MEDIUM' | 'HIGH';
 }): Promise<T> {
-  const model = Deno.env.get('VERTEX_TEXT_MODEL') ?? 'gemini-3.5-flash';
+  const model = Deno.env.get('VERTEX_TEXT_MODEL') ?? 'gemini-3.8-flash';
   const token = await getVertexAccessToken();
   let lastError = 'Vertex text request failed';
   for (let attempt = 0; attempt < 3; attempt++) {
@@ -54,6 +55,7 @@ export async function vertexGenerateJson<T>(opts: {
           temperature: opts.temperature ?? 0.5,
           responseMimeType: 'application/json',
           responseSchema: opts.schema,
+          thinkingConfig: { thinkingLevel: opts.thinkingLevel ?? 'LOW' },
         },
       }),
     });
@@ -97,52 +99,70 @@ export async function vertexGenerateImage(opts: {
   prompt: string;
   references?: Array<{ mimeType: string; data: string }>;
 }): Promise<{ bytes: Uint8Array; mimeType: string }> {
-  const model = Deno.env.get('VERTEX_IMAGE_MODEL') ?? 'gemini-3.1-flash-image';
+  const model = Deno.env.get('VERTEX_IMAGE_MODEL') ?? 'gemini-nano-banana-3';
   const token = await getVertexAccessToken();
-  const res = await fetch(endpointUrl(model), {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${token}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({
-      contents: [
-        {
-          role: 'user',
-          parts: [
-            ...(opts.references ?? []).map((r) => ({
-              inlineData: { mimeType: r.mimeType, data: r.data },
-            })),
-            { text: opts.prompt },
-          ],
-        },
-      ],
-      generationConfig: {
-        responseModalities: ['TEXT', 'IMAGE'],
-        imageConfig: { aspectRatio: '1:1' },
+  const payload = JSON.stringify({
+    contents: [
+      {
+        role: 'user',
+        parts: [
+          ...(opts.references ?? []).map((r) => ({
+            inlineData: { mimeType: r.mimeType, data: r.data },
+          })),
+          { text: opts.prompt },
+        ],
       },
-    }),
+    ],
+    generationConfig: {
+      responseModalities: ['IMAGE'],
+      imageConfig: { aspectRatio: '1:1' },
+      thinkingConfig: { thinkingLevel: 'MINIMAL' },
+    },
   });
-  if (!res.ok) {
-    throw new Error(`Vertex image error ${res.status}: ${await res.text()}`);
-  }
-  const json = await res.json();
-  const parts = (json?.candidates?.[0]?.content?.parts ?? []) as Array<{
-    inlineData?: { data: string; mimeType?: string };
-    thought?: boolean;
-  }>;
-  for (const p of parts) {
-    if (!p.thought && p.inlineData?.data) {
-      const bin = atob(p.inlineData.data);
-      const bytes = new Uint8Array(bin.length);
-      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-      return {
-        bytes,
-        mimeType: p.inlineData.mimeType ?? 'image/png',
-      };
+
+  let lastError = 'Vertex image request failed';
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const res = await fetch(endpointUrl(model), {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: payload,
+    });
+    if (res.ok) {
+      const json = await res.json();
+      const parts = (json?.candidates?.[0]?.content?.parts ?? []) as Array<{
+        inlineData?: { data: string; mimeType?: string };
+        thought?: boolean;
+      }>;
+      for (const p of parts) {
+        if (!p.thought && p.inlineData?.data) {
+          const bin = atob(p.inlineData.data);
+          const bytes = new Uint8Array(bin.length);
+          for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+          return {
+            bytes,
+            mimeType: p.inlineData.mimeType ?? 'image/png',
+          };
+        }
+      }
+      lastError = 'Vertex returned no image';
+      if (attempt < 2) {
+        await new Promise((r) => setTimeout(r, 1500 * (attempt + 1)));
+        continue;
+      }
+      throw new Error(lastError);
     }
+    const errText = await res.text();
+    lastError = `Vertex image error ${res.status}: ${errText}`;
+    if ((res.status === 429 || res.status >= 500) && attempt < 2) {
+      await new Promise((r) => setTimeout(r, 2000 * (attempt + 1)));
+      continue;
+    }
+    throw new Error(lastError);
   }
-  throw new Error('Vertex returned no image');
+  throw new Error(lastError);
 }
 
 function pcm16ToWav(pcmBytes: Uint8Array, sampleRate = 24000): Uint8Array {
@@ -173,11 +193,15 @@ function pcm16ToWav(pcmBytes: Uint8Array, sampleRate = 24000): Uint8Array {
   return wav;
 }
 
+export function getVertexTtsModel(): string {
+  return Deno.env.get('VERTEX_TTS_MODEL') ?? 'gemini-3.8-flash-tts';
+}
+
 export async function vertexGenerateSpeech(opts: {
   text: string;
   voiceName?: string;
 }): Promise<{ wavBytes: Uint8Array; base64Wav: string }> {
-  const model = Deno.env.get('VERTEX_TTS_MODEL') ?? 'gemini-2.5-flash-tts';
+  const model = getVertexTtsModel();
   const token = await getVertexAccessToken();
   const res = await fetch(endpointUrl(model), {
     method: 'POST',

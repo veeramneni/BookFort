@@ -1,17 +1,16 @@
 import { createClient } from 'jsr:@supabase/supabase-js@2';
+import { getMonthlyImageLimits } from '../_shared/app_config.ts';
 import { corsHeaders } from '../_shared/cors.ts';
 import {
   evaluateIncomingEvent,
   extractEventTimestampMs,
+  isTestStoreEvent,
   parseEpochMs,
   resolveStateFromEvent,
 } from './logic.ts';
 
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
-const FREE_IMAGE_LIMIT = 15;
-const PRO_IMAGE_LIMIT = 100;
 
 function constantTimeEquals(a: string, b: string): boolean {
   if (a.length !== b.length) return false;
@@ -90,6 +89,12 @@ Deno.serve(async (req) => {
   const eventType = String(event.type ?? '').toUpperCase();
   if (eventType === 'TEST') {
     return new Response(JSON.stringify({ ok: true, test: true }), {
+      headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+    });
+  }
+
+  if (isTestStoreEvent(event)) {
+    return new Response(JSON.stringify({ ok: true, ignored: 'test_store' }), {
       headers: { ...corsHeaders, 'Content-Type': 'application/json' },
     });
   }
@@ -251,8 +256,9 @@ Deno.serve(async (req) => {
 
   // Sync current month's usage_quotas limit immediately so upgrades unlock right away.
   const period = new Date().toISOString().slice(0, 7);
+  const imageLimits = await getMonthlyImageLimits(admin);
   const targetLimit =
-    resolved.planTier === 'pro' ? PRO_IMAGE_LIMIT : FREE_IMAGE_LIMIT;
+    resolved.planTier === 'pro' ? imageLimits.pro : imageLimits.free;
   await admin.from('usage_quotas').upsert(
     {
       parent_id: appUserId,

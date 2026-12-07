@@ -1,3 +1,4 @@
+import 'package:bookfort/core/sharing_guard.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_animate/flutter_animate.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -339,6 +340,7 @@ class _CreateBookScreenState extends ConsumerState<CreateBookScreen> {
                           ],
                         ),
                         if (_coAuthorId != null) ...[
+                          const Text(onlineSafetyMessage),
                           const SizedBox(height: 14),
                           SegmentedButton<TurnMode>(
                             segments: const [

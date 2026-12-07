@@ -17,6 +17,7 @@ class IllustrationFrame extends StatelessWidget {
     this.characters = const [],
     this.emptyHint = 'Write your page, then tap Paint!',
     this.radius = SpRadii.lg,
+    this.onReport,
   });
 
   final ArtStylePreset style;
@@ -27,6 +28,7 @@ class IllustrationFrame extends StatelessWidget {
   final List<BookCharacter> characters;
   final String emptyHint;
   final double radius;
+  final VoidCallback? onReport;
 
   @override
   Widget build(BuildContext context) {
@@ -49,13 +51,38 @@ class IllustrationFrame extends StatelessWidget {
             child: painting
                 ? _Painting(key: const ValueKey('painting'), style: style)
                 : hasArtwork
-                    ? SizedBox.expand(
+                    ? Stack(
                         key: ValueKey(imagePath ?? imageRef),
-                        child: SpImage(
-                          imageRef,
-                          imagePath: imagePath,
-                          bookId: bookId,
-                        ),
+                        fit: StackFit.expand,
+                        children: [
+                          SpImage(
+                            imageRef,
+                            imagePath: imagePath,
+                            bookId: bookId,
+                          ),
+                          if (onReport != null)
+                            Positioned(
+                              top: 8,
+                              right: 8,
+                              child: Material(
+                                color: Colors.black.withValues(alpha: 0.48),
+                                shape: const CircleBorder(),
+                                clipBehavior: Clip.antiAlias,
+                                child: IconButton(
+                                  tooltip: 'Report content',
+                                  constraints: const BoxConstraints.tightFor(
+                                    width: 34,
+                                    height: 34,
+                                  ),
+                                  padding: EdgeInsets.zero,
+                                  iconSize: 18,
+                                  color: Colors.white,
+                                  onPressed: onReport,
+                                  icon: const Icon(Icons.flag_outlined),
+                                ),
+                              ),
+                            ),
+                        ],
                       )
                     : _Sketch(
                         key: const ValueKey('sketch'),

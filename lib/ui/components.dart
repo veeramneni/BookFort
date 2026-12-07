@@ -1,3 +1,4 @@
+import 'package:bookfort/core/sharing_guard.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -761,93 +762,281 @@ void showSpToast(BuildContext context, String message, {IconData? icon}) {
 /// Width breakpoint helper for tablet/desktop layouts.
 bool isWide(BuildContext context) => MediaQuery.sizeOf(context).width >= 840;
 
+/// Tracks books currently running a PDF export so rapid repeat taps cannot
+/// pile up parallel safety checks or duplicate share sheets.
+final Set<String> _inFlightPdfExports = <String>{};
+
 /// Exports an 8×8" PDF after safety verification. If one or more illustrations
 /// fail to download (even after refreshing signed URLs), shows a clear dialog
 /// naming the missing page(s) with **Retry** or **Export Text-Only** choices.
+///
+/// Once the full-color PDF bytes are ready, presents a clean choice between
+/// **Save or Share Full-Color PDF** (`Printing.sharePdf`) and **Print Book**
+/// (`Printing.layoutPdf` with `OutputType.photo`) so saving/sharing never picks
+/// up a monochrome printer's grayscale preview.
 Future<void> exportBookPdfWithRecovery(
   BuildContext context,
   WidgetRef ref,
-  Book book,
-) async {
-  final notifier = ref.read(libraryProvider.notifier);
-  final safetyErr = await notifier.verifyBookForSharing(book.id);
-  if (safetyErr != null) {
-    if (context.mounted) {
-      showSpToast(context, safetyErr, icon: Icons.info_outline_rounded);
-    }
-    return;
+  Book book, {
+  PdfExportMode? mode,
+}) async {
+  if (!_inFlightPdfExports.add(book.id)) return;
+
+  final navigator = Navigator.of(context, rootNavigator: true);
+  var progressOpen = false;
+
+  void showProgress(String message) {
+    if (progressOpen || !context.mounted) return;
+    progressOpen = true;
+    showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      useRootNavigator: true,
+      builder: (_) => PopScope(
+        canPop: false,
+        child: AlertDialog(
+          content: Row(
+            children: [
+              const SizedBox(
+                width: 24,
+                height: 24,
+                child: CircularProgressIndicator(strokeWidth: 2.5),
+              ),
+              const SizedBox(width: 16),
+              Expanded(child: Text(message)),
+            ],
+          ),
+        ),
+      ),
+    ).whenComplete(() => progressOpen = false);
   }
 
-  final aiService = ref.read(aiServiceProvider);
-  var allowMissingArtwork = false;
-  while (true) {
-    final refreshed = await notifier.refreshBookArtwork(book.id) ?? book;
-    try {
-      final bytes = await PdfService.buildBookPdf(
-        refreshed,
-        aiService: aiService,
-        allowMissingArtwork: allowMissingArtwork,
-      );
-      final err = await PdfService.shareOrPrintBytes(
-        title: refreshed.title,
-        bytes: bytes,
-      );
-      if (err != null && context.mounted) {
-        showSpToast(context, err, icon: Icons.info_outline_rounded);
-      }
+  void hideProgress() {
+    if (!progressOpen) return;
+    progressOpen = false;
+    if (navigator.mounted && navigator.canPop()) {
+      navigator.pop();
+    }
+  }
+
+  try {
+    if (!await confirmParentSharing(context, ref, 'export a PDF') ||
+        !context.mounted) {
       return;
-    } on PdfArtworkLoadException catch (e) {
-      if (!context.mounted) return;
-      final choice = await showDialog<String>(
-        context: context,
-        builder: (ctx) => AlertDialog(
-          title: const Text('Some Artwork Couldn\'t Load'),
-          content: Text(
-            '${e.userMessage}\n\nYou can retry downloading the illustrations, or export a text-only PDF without the missing picture(s).',
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.of(ctx).pop('cancel'),
-              child: const Text('Cancel'),
-            ),
-            OutlinedButton(
-              onPressed: () => Navigator.of(ctx).pop('text_only'),
-              child: const Text('Export Text-Only'),
-            ),
-            FilledButton(
-              style: FilledButton.styleFrom(
-                backgroundColor: SpColors.grape,
-                foregroundColor: Colors.white,
-              ),
-              onPressed: () => Navigator.of(ctx).pop('retry'),
-              child: const Text('Retry'),
-            ),
-          ],
-        ),
-      );
-      if (choice == 'retry') {
-        continue;
-      } else if (choice == 'text_only') {
-        allowMissingArtwork = true;
-        continue;
-      }
-      return;
-    } on PdfFontLoadException catch (e) {
-      if (context.mounted) {
-        showSpToast(context, e.userMessage, icon: Icons.info_outline_rounded);
-      }
-      return;
-    } catch (_) {
+    }
+    showProgress('Checking safety & preparing your book PDF…');
+    final notifier = ref.read(libraryProvider.notifier);
+    final verification = await notifier.verifyBookSnapshotForSharing(book.id);
+    if (verification.error != null || verification.book == null) {
+      hideProgress();
       if (context.mounted) {
         showSpToast(
           context,
-          'Could not build the PDF right now. Please try again.',
+          verification.error ?? 'Book not found.',
           icon: Icons.info_outline_rounded,
         );
       }
       return;
     }
+
+    // Lock export to the exact verified snapshot so concurrent edits neither
+    // get overwritten by artwork refresh nor slip into the PDF unverified.
+    final verifiedSnapshot = verification.book!;
+    final aiService = ref.read(aiServiceProvider);
+    final artworkCache = PdfArtworkCache();
+    final resolvedSnapshot = await notifier.resolveBookArtworkSnapshot(
+      verifiedSnapshot,
+      timeout: PdfService.artworkDownloadTimeout,
+    );
+    var exportWithoutMissingArtwork = false;
+    while (true) {
+      showProgress('Preparing your book PDF…');
+      try {
+        final bytes = await PdfService.buildBookPdf(
+          resolvedSnapshot,
+          aiService: aiService,
+          artworkCache: artworkCache,
+          allowMissingArtwork: exportWithoutMissingArtwork,
+          skipUncachedArtwork: exportWithoutMissingArtwork,
+        );
+        hideProgress();
+
+        if (!context.mounted) return;
+        final chosenMode =
+            mode ??
+            await _showPdfReadyActionDialog(
+              context,
+              book: resolvedSnapshot,
+            );
+        if (chosenMode == null || !context.mounted) return;
+
+        final screenSize = MediaQuery.sizeOf(context);
+        final shareBounds = Rect.fromCenter(
+          center: Offset(screenSize.width / 2, screenSize.height / 2),
+          width: 24,
+          height: 24,
+        );
+        final err = await PdfService.presentPdfBytes(
+          title: resolvedSnapshot.title,
+          bytes: bytes,
+          mode: chosenMode,
+          shareBounds: shareBounds,
+        );
+        if (err != null && context.mounted) {
+          showSpToast(context, err, icon: Icons.info_outline_rounded);
+        }
+        return;
+      } on PdfArtworkLoadException catch (e) {
+        hideProgress();
+        if (!context.mounted) return;
+        final choice = await showDialog<String>(
+          context: context,
+          builder: (ctx) => AlertDialog(
+            title: const Text('Some Artwork Couldn\'t Load'),
+            content: Text(
+              '${e.userMessage}\n\nYou can retry downloading the illustrations, or export a text-only PDF without the missing picture(s).',
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.of(ctx).pop('cancel'),
+                child: const Text('Cancel'),
+              ),
+              OutlinedButton(
+                onPressed: () => Navigator.of(ctx).pop('text_only'),
+                child: const Text('Export Text-Only'),
+              ),
+              FilledButton(
+                style: FilledButton.styleFrom(
+                  backgroundColor: SpColors.grape,
+                  foregroundColor: Colors.white,
+                ),
+                onPressed: () => Navigator.of(ctx).pop('retry'),
+                child: const Text('Retry'),
+              ),
+            ],
+          ),
+        );
+        if (choice == 'retry') {
+          continue;
+        } else if (choice == 'text_only') {
+          exportWithoutMissingArtwork = true;
+          continue;
+        }
+        return;
+      } on PdfFontLoadException catch (e) {
+        hideProgress();
+        if (context.mounted) {
+          showSpToast(context, e.userMessage, icon: Icons.info_outline_rounded);
+        }
+        return;
+      } catch (_) {
+        hideProgress();
+        if (context.mounted) {
+          showSpToast(
+            context,
+            'Could not build the PDF right now. Please try again.',
+            icon: Icons.info_outline_rounded,
+          );
+        }
+        return;
+      }
+    }
+  } finally {
+    hideProgress();
+    _inFlightPdfExports.remove(book.id);
   }
+}
+
+Future<PdfExportMode?> _showPdfReadyActionDialog(
+  BuildContext context, {
+  required Book book,
+}) {
+  final t = Theme.of(context).textTheme;
+  return showDialog<PdfExportMode>(
+    context: context,
+    builder: (ctx) => AlertDialog(
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(SpRadii.lg),
+      ),
+      title: Row(
+        children: [
+          Container(
+            width: 40,
+            height: 40,
+            decoration: BoxDecoration(
+              color: SpColors.grapeSoft,
+              borderRadius: BorderRadius.circular(SpRadii.sm),
+            ),
+            child: const Icon(
+              Icons.picture_as_pdf_rounded,
+              color: SpColors.grape,
+            ),
+          ),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text('8×8" Book PDF Ready', style: t.titleLarge),
+                Text(
+                  book.title,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: t.bodySmall,
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+      content: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 380),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            FilledButton.icon(
+              style: FilledButton.styleFrom(
+                backgroundColor: SpColors.grape,
+                foregroundColor: Colors.white,
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 18,
+                  vertical: 14,
+                ),
+              ),
+              onPressed: () => Navigator.of(ctx).pop(PdfExportMode.share),
+              icon: const Icon(Icons.ios_share_rounded),
+              label: const Text('Save or Share Full-Color PDF'),
+            ),
+            const SizedBox(height: 10),
+            OutlinedButton.icon(
+              style: OutlinedButton.styleFrom(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 18,
+                  vertical: 14,
+                ),
+              ),
+              onPressed: () => Navigator.of(ctx).pop(PdfExportMode.print),
+              icon: const Icon(Icons.print_rounded),
+              label: const Text('Print Book (Color)'),
+            ),
+            const SizedBox(height: 12),
+            Text(
+              'Tip: Save or Share exports the exact full-color PDF. When printing, make sure Color is selected if your printer defaults to Black & White.',
+              style: t.bodySmall,
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(ctx).pop(),
+          child: const Text('Cancel'),
+        ),
+      ],
+    ),
+  );
 }
 
 /// Modal dialog that lets an author edit a book's title and story idea at any time.

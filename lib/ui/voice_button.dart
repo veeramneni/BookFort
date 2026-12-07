@@ -366,6 +366,7 @@ class _VoiceButtonState extends State<VoiceButton> {
 
       if (!_initialized) {
         _initialized = await _speech.initialize(
+          options: [SpeechToText.androidNoBluetooth],
           onStatus: (s) => _activeStatusHandler?.call(s),
           onError: (e) => _activeErrorHandler?.call(e.errorMsg),
         );

@@ -232,7 +232,12 @@ Deno.serve(async (req) => {
           const bytes = new Uint8Array(await blob.arrayBuffer());
           let bin = '';
           for (const b of bytes) bin += String.fromCharCode(b);
-          refs.push({ mimeType: blob.type || 'image/png', data: btoa(bin) });
+          const fallbackMime = verifiedPath.endsWith('.jpg') || verifiedPath.endsWith('.jpeg')
+            ? 'image/jpeg'
+            : verifiedPath.endsWith('.webp')
+            ? 'image/webp'
+            : 'image/png';
+          refs.push({ mimeType: blob.type || fallbackMime, data: btoa(bin) });
         }
       }
     }
@@ -253,7 +258,12 @@ Deno.serve(async (req) => {
         const bytes = new Uint8Array(await blob.arrayBuffer());
         let bin = '';
         for (const b of bytes) bin += String.fromCharCode(b);
-        refs.push({ mimeType: blob.type || 'image/png', data: btoa(bin) });
+        const fallbackMime = verifiedPagePath.endsWith('.jpg') || verifiedPagePath.endsWith('.jpeg')
+          ? 'image/jpeg'
+          : verifiedPagePath.endsWith('.webp')
+          ? 'image/webp'
+          : 'image/png';
+        refs.push({ mimeType: blob.type || fallbackMime, data: btoa(bin) });
         hasRefPageImage = true;
       }
     }
@@ -304,7 +314,12 @@ Deno.serve(async (req) => {
       references: refs,
     });
 
-    const path = `books/${bookId}/pages/${pageId}-${Date.now()}.png`;
+    const ext = img.mimeType === 'image/jpeg'
+      ? 'jpg'
+      : img.mimeType === 'image/webp'
+      ? 'webp'
+      : 'png';
+    const path = `books/${bookId}/pages/${pageId}-${Date.now()}.${ext}`;
     const { error: uploadErr } = await caller.admin.storage
       .from('book-images')
       .upload(path, img.bytes, {

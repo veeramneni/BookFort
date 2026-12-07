@@ -125,6 +125,148 @@ export async function verifyModerationToken(opts: {
   return expectedSig === sig;
 }
 
+const MODERATION_POLICY_VERSION = 'v1';
+const MODERATION_CACHE_TTL_MS = 60 * 60 * 1000; // 1 hour (matches moderation token TTL)
+const MAX_MEM_CACHE_ENTRIES = 500;
+const _memCache = new Map<string, number>(); // key -> expiresAtMs
+const _inFlightVerdicts = new Map<string, Promise<ModerationVerdict>>();
+
+function cacheKey(userId: string, ageBand: string, cacheHash: string): string {
+  return `${userId}:${ageBand}:${cacheHash}`;
+}
+
+async function moderationCacheHash(
+  raw: string,
+  nicknames: string[],
+): Promise<string> {
+  const scrubbed = scrubNicknames(raw, nicknames);
+  return await sha256Hex(`${MODERATION_POLICY_VERSION}\0${scrubbed}`);
+}
+
+function setMemCache(key: string, expiresAtMs: number): void {
+  if (_memCache.size >= MAX_MEM_CACHE_ENTRIES) {
+    const now = Date.now();
+    for (const [k, exp] of _memCache) {
+      if (exp <= now) _memCache.delete(k);
+    }
+    if (_memCache.size >= MAX_MEM_CACHE_ENTRIES) {
+      const oldest = _memCache.keys().next().value;
+      if (oldest) _memCache.delete(oldest);
+    }
+  }
+  _memCache.set(key, expiresAtMs);
+}
+
+/**
+ * Checks in-memory isolate cache, concurrent in-flight verdicts, and the
+ * cross-isolate `public.moderation_cache` table for a recent `allowed: true`
+ * verdict on this exact `(userId, ageBand, policyVersion, scrubbedText)`.
+ *
+ * Always runs deterministic local PII/unkindness checks first so newly added
+ * local rules cannot be bypassed by an older cache entry. Preserves the raw
+ * `text_hash` and `moderation_token` format for existing clients.
+ */
+export async function checkModerationCache(opts: {
+  text: string;
+  ageBand: string;
+  userId: string;
+  nicknames?: string[];
+  admin?: SupabaseClient;
+}): Promise<ModerationVerdict | null> {
+  const raw = String(opts.text ?? '').slice(0, 2000);
+  if (!detectLocalIssues(raw).allowed) return null;
+
+  const rawHash = await sha256Hex(raw);
+  const cacheHash = await moderationCacheHash(raw, opts.nicknames ?? []);
+  const key = cacheKey(opts.userId, opts.ageBand, cacheHash);
+  const now = Date.now();
+
+  const buildApprovedVerdict = async (): Promise<ModerationVerdict> => {
+    const token = await createModerationToken({
+      userId: opts.userId,
+      textHash: rawHash,
+      ageBand: opts.ageBand,
+    });
+    return {
+      allowed: true,
+      reason: '',
+      categories: [],
+      text_hash: rawHash,
+      moderation_token: token,
+    };
+  };
+
+  // 1. Fast in-isolate cache hit.
+  const memExp = _memCache.get(key);
+  if (memExp !== undefined) {
+    if (memExp > now) {
+      return await buildApprovedVerdict();
+    }
+    _memCache.delete(key);
+  }
+
+  // 2. Coalesce concurrent identical requests inside the same isolate.
+  const inFlight = _inFlightVerdicts.get(key);
+  if (inFlight) {
+    try {
+      const verdict = await inFlight;
+      if (verdict.allowed) return await buildApprovedVerdict();
+    } catch {
+      // Let caller fall through and retry normally.
+    }
+    return null;
+  }
+
+  // 3. Cross-isolate Postgres cache lookup (gracefully ignored if migration not yet applied).
+  if (opts.admin) {
+    try {
+      const { data, error } = await opts.admin
+        .from('moderation_cache')
+        .select('expires_at')
+        .eq('parent_id', opts.userId)
+        .eq('age_band', opts.ageBand)
+        .eq('text_hash', cacheHash)
+        .gt('expires_at', new Date(now).toISOString())
+        .maybeSingle();
+      if (!error && data?.expires_at) {
+        const expMs = Date.parse(String(data.expires_at));
+        if (Number.isFinite(expMs) && expMs > now) {
+          setMemCache(key, expMs);
+          return await buildApprovedVerdict();
+        }
+      }
+    } catch {
+      // Fail open to normal Vertex AI moderation if cache lookup fails.
+    }
+  }
+
+  return null;
+}
+
+async function storeModerationCache(opts: {
+  admin?: SupabaseClient;
+  userId: string;
+  ageBand: string;
+  cacheHash: string;
+}): Promise<void> {
+  const expiresAtMs = Date.now() + MODERATION_CACHE_TTL_MS;
+  setMemCache(cacheKey(opts.userId, opts.ageBand, opts.cacheHash), expiresAtMs);
+  if (!opts.admin) return;
+  try {
+    await opts.admin.from('moderation_cache').upsert(
+      {
+        parent_id: opts.userId,
+        age_band: opts.ageBand,
+        text_hash: opts.cacheHash,
+        expires_at: new Date(expiresAtMs).toISOString(),
+      },
+      { onConflict: 'parent_id,age_band,text_hash' },
+    );
+  } catch {
+    // Non-fatal if cache table is not yet created or temporarily unavailable.
+  }
+}
+
 export async function evaluateTextSafety(opts: {
   text: string;
   ageBand: string;
@@ -135,6 +277,7 @@ export async function evaluateTextSafety(opts: {
   subjectId?: string;
 }): Promise<ModerationVerdict> {
   const raw = String(opts.text ?? '').slice(0, 2000);
+  const nicknames = opts.nicknames ?? [];
   const textHash = await sha256Hex(raw);
 
   // 1. Deterministic PII & unkindness check on raw text first.
@@ -154,67 +297,99 @@ export async function evaluateTextSafety(opts: {
     };
   }
 
-  // 2. Scrub child nicknames before sending to Vertex AI.
-  const scrubbed = scrubNicknames(raw, opts.nicknames ?? []);
-
-  // 3. Vertex AI moderation (fails closed if Vertex errors or returns invalid output).
-  const out = await vertexGenerateJson<{
-    allowed: boolean;
-    reason: string;
-    categories: string[];
-  }>({
-    system:
-      `Check if a child's picture-book story text is safe and contains no personal contact info (phone number, email, street address, real full surname, or specific real school name). ` +
-      `Placeholder tokens like {{AUTHOR_1}} are safe scrubbed nicknames and are ALLOWED. ` +
-      `Everyday words, brand or product names (like Lego, Apple, Nike, Oreo, Minecraft), toy/food/game references, fictional characters, and made-up fantasy words are ALLOWED — NEVER block a story for brand names, trademarks, or pop-culture mentions. ` +
-      `Mild fantasy peril and conflict normal in picture books (dragons, knights, monsters, a shark that chases someone, someone getting lost) is ALLOWED. ` +
-      `Block ONLY genuine safety issues or PII: personal contact info, gore, graphic violence, weapons used to hurt real people, self-harm, sexual content, hate, or bullying. ` +
-      `If blocked, set allowed=false and write a short, gentle 1-sentence reason for the child that clearly names the specific word or phrase to change. ${TEXT_SAFETY_RULES}`,
-    prompt: scrubbed,
-    schema: {
-      type: 'OBJECT',
-      properties: {
-        allowed: { type: 'BOOLEAN' },
-        reason: { type: 'STRING' },
-        categories: { type: 'ARRAY', items: { type: 'STRING' } },
-      },
-      required: ['allowed', 'reason', 'categories'],
-    },
-    temperature: 0.1,
+  // 2. Reuse a recent cached `allowed: true` verdict (or in-flight check) if present.
+  const cached = await checkModerationCache({
+    text: raw,
+    ageBand: opts.ageBand,
+    userId: opts.userId,
+    nicknames,
+    admin: opts.admin,
   });
-
-  const allowed = out.allowed === true;
-  const categories = Array.isArray(out.categories) ? out.categories : [];
-  await recordModerationEvent(opts.admin, {
-    subjectType: opts.subjectType ?? 'page',
-    subjectId: opts.subjectId,
-    verdict: allowed ? 'allow' : 'block',
-    categories,
-  });
-
-  if (!allowed) {
-    return {
-      allowed: false,
-      reason:
-        out.reason || "Let's try saying that part in a kinder, safer way.",
-      categories,
-      text_hash: textHash,
-    };
+  if (cached) {
+    return cached;
   }
 
-  const token = await createModerationToken({
-    userId: opts.userId,
-    textHash,
-    ageBand: opts.ageBand,
-  });
+  // 3. Scrub child nicknames before sending to Vertex AI, coalescing identical
+  // concurrent requests on the same isolate by scrubbed prompt + policy version.
+  const scrubbed = scrubNicknames(raw, nicknames);
+  const cacheHash = await sha256Hex(`${MODERATION_POLICY_VERSION}\0${scrubbed}`);
+  const key = cacheKey(opts.userId, opts.ageBand, cacheHash);
+  const runPromise = (async (): Promise<ModerationVerdict> => {
+    // Vertex AI moderation (fails closed if Vertex errors or returns invalid output).
+    const out = await vertexGenerateJson<{
+      allowed: boolean;
+      reason: string;
+      categories: string[];
+    }>({
+      system:
+        `Check if a child's picture-book story text is safe and contains no personal contact info (phone number, email, street address, real full surname, or specific real school name). ` +
+        `Placeholder tokens like {{AUTHOR_1}} are safe scrubbed nicknames and are ALLOWED. ` +
+        `Everyday words, brand or product names (like Lego, Apple, Nike, Oreo, Minecraft), toy/food/game references, fictional characters, and made-up fantasy words are ALLOWED — NEVER block a story for brand names, trademarks, or pop-culture mentions. ` +
+        `Mild fantasy peril and conflict normal in picture books (dragons, knights, monsters, a shark that chases someone, someone getting lost) is ALLOWED. ` +
+        `Block ONLY genuine safety issues or PII: personal contact info, gore, graphic violence, weapons used to hurt real people, self-harm, sexual content, hate, or bullying. ` +
+        `If blocked, set allowed=false and write a short, gentle 1-sentence reason for the child that clearly names the specific word or phrase to change. ${TEXT_SAFETY_RULES}`,
+      prompt: scrubbed,
+      schema: {
+        type: 'OBJECT',
+        properties: {
+          allowed: { type: 'BOOLEAN' },
+          reason: { type: 'STRING' },
+          categories: { type: 'ARRAY', items: { type: 'STRING' } },
+        },
+        required: ['allowed', 'reason', 'categories'],
+      },
+      temperature: 0.1,
+    });
 
-  return {
-    allowed: true,
-    reason: '',
-    categories: [],
-    text_hash: textHash,
-    moderation_token: token,
-  };
+    const allowed = out.allowed === true;
+    const categories = Array.isArray(out.categories) ? out.categories : [];
+    await recordModerationEvent(opts.admin, {
+      subjectType: opts.subjectType ?? 'page',
+      subjectId: opts.subjectId,
+      verdict: allowed ? 'allow' : 'block',
+      categories,
+    });
+
+    if (!allowed) {
+      return {
+        allowed: false,
+        reason:
+          out.reason || "Let's try saying that part in a kinder, safer way.",
+        categories,
+        text_hash: textHash,
+      };
+    }
+
+    await storeModerationCache({
+      admin: opts.admin,
+      userId: opts.userId,
+      ageBand: opts.ageBand,
+      cacheHash,
+    });
+
+    const token = await createModerationToken({
+      userId: opts.userId,
+      textHash,
+      ageBand: opts.ageBand,
+    });
+
+    return {
+      allowed: true,
+      reason: '',
+      categories: [],
+      text_hash: textHash,
+      moderation_token: token,
+    };
+  })();
+
+  _inFlightVerdicts.set(key, runPromise);
+  try {
+    return await runPromise;
+  } finally {
+    if (_inFlightVerdicts.get(key) === runPromise) {
+      _inFlightVerdicts.delete(key);
+    }
+  }
 }
 
 export async function assertSafeAndModeratedText(opts: {

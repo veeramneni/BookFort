@@ -1,4 +1,5 @@
 import { createClient, SupabaseClient } from 'jsr:@supabase/supabase-js@2';
+import { getMonthlyImageLimits } from './app_config.ts';
 import { corsHeaders } from './cors.ts';
 
 export class HttpError extends Error {
@@ -193,9 +194,6 @@ export async function requireAuthorizedCaller(
   };
 }
 
-const FREE_IMAGE_LIMIT = 15;
-const PRO_IMAGE_LIMIT = 100;
-
 async function isParentPro(
   admin: SupabaseClient,
   parentId: string,
@@ -216,10 +214,13 @@ async function isParentPro(
   return true;
 }
 
-function quotaLimitMessage(pro: boolean): string {
+function quotaLimitMessage(
+  pro: boolean,
+  limits: { free: number; pro: number },
+): string {
   return pro
-    ? `Monthly BookFort Plus illustration quota (${PRO_IMAGE_LIMIT}) reached for this family account`
-    : `Monthly Free plan illustration quota (${FREE_IMAGE_LIMIT}) reached. Upgrade to BookFort Plus in Settings for ${PRO_IMAGE_LIMIT} illustrations/month.`;
+    ? `Monthly BookFort Plus illustration quota (${limits.pro}) reached for this family account`
+    : `Monthly Free plan illustration quota (${limits.free}) reached. Upgrade to BookFort Plus in Settings for ${limits.pro} illustrations/month.`;
 }
 
 /**
@@ -232,8 +233,11 @@ export async function checkUsageQuota(
   cost: number,
 ): Promise<void> {
   if (cost <= 0) return;
-  const pro = await isParentPro(admin, parentId);
-  const limit = pro ? PRO_IMAGE_LIMIT : FREE_IMAGE_LIMIT;
+  const [pro, limits] = await Promise.all([
+    isParentPro(admin, parentId),
+    getMonthlyImageLimits(admin),
+  ]);
+  const limit = pro ? limits.pro : limits.free;
   const period = new Date().toISOString().slice(0, 7);
   const { data: existing, error: selectErr } = await admin
     .from('usage_quotas')
@@ -246,7 +250,7 @@ export async function checkUsageQuota(
   }
   const used = existing?.images_used ?? 0;
   if (used + cost > limit) {
-    throw new HttpError(429, quotaLimitMessage(pro));
+    throw new HttpError(429, quotaLimitMessage(pro, limits));
   }
 }
 
@@ -265,15 +269,21 @@ export async function consumeUsageQuota(
   );
   if (!rpcErr && typeof allowed === 'boolean') {
     if (!allowed) {
-      const pro = await isParentPro(admin, parentId);
-      throw new HttpError(429, quotaLimitMessage(pro));
+      const [pro, limits] = await Promise.all([
+        isParentPro(admin, parentId),
+        getMonthlyImageLimits(admin),
+      ]);
+      throw new HttpError(429, quotaLimitMessage(pro, limits));
     }
     return;
   }
 
   // Fallback check if the RPC has not been migrated yet.
-  const pro = await isParentPro(admin, parentId);
-  const limit = pro ? PRO_IMAGE_LIMIT : FREE_IMAGE_LIMIT;
+  const [pro, limits] = await Promise.all([
+    isParentPro(admin, parentId),
+    getMonthlyImageLimits(admin),
+  ]);
+  const limit = pro ? limits.pro : limits.free;
   const period = new Date().toISOString().slice(0, 7);
   const { data: existing, error: selectErr } = await admin
     .from('usage_quotas')
@@ -286,7 +296,7 @@ export async function consumeUsageQuota(
   }
   const used = existing?.images_used ?? 0;
   if (used + cost > limit) {
-    throw new HttpError(429, quotaLimitMessage(pro));
+    throw new HttpError(429, quotaLimitMessage(pro, limits));
   }
   const { error: upsertErr } = await admin.from('usage_quotas').upsert(
     {
@@ -351,7 +361,7 @@ export const AI_RATE_LIMITS: Record<
 > = {
   'page-narrate': { perMinute: 15, perDay: 150, label: 'Read-aloud' },
   'story-helper': { perMinute: 20, perDay: 200, label: 'Story helper' },
-  'moderate-text': { perMinute: 30, perDay: 300, label: 'Safety check' },
+  'moderate-text': { perMinute: 60, perDay: 600, label: 'Safety check' },
   'character-generate': { perMinute: 10, perDay: 60, label: 'Character art' },
   'page-illustrate': { perMinute: 10, perDay: 100, label: 'Page illustration' },
 };

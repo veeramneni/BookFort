@@ -17,7 +17,3 @@ enum AgeBand {
     orElse: () => defaultBand,
   );
 }
-
-/// Generous page cap per book so kids can write a quick 2-page picture book
-/// or a longer multi-chapter adventure.
-const int kMaxMainPagesPerBook = 16;

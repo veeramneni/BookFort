@@ -1,13 +1,11 @@
 import { createClient } from 'jsr:@supabase/supabase-js@2';
+import { getMonthlyImageLimits } from '../_shared/app_config.ts';
 import { corsHeaders } from '../_shared/cors.ts';
 import {
   evaluateSyncSnapshot,
   extractSnapshotTimestampMs,
   isExistingRowActivePro,
 } from './logic.ts';
-
-const FREE_IMAGE_LIMIT = 15;
-const PRO_IMAGE_LIMIT = 100;
 
 /**
  * Verifies the signed-in parent's active RevenueCat entitlement directly with
@@ -157,11 +155,12 @@ Deno.serve(async (req) => {
   }
 
   const planTier = isActive ? 'pro' : 'free';
-  const targetLimit = isActive ? PRO_IMAGE_LIMIT : FREE_IMAGE_LIMIT;
   const snapshotMs = extractSnapshotTimestampMs(rcJson, syncStartedAtMs);
   const snapshotAtIso = new Date(snapshotMs).toISOString();
 
   const admin = createClient(supabaseUrl, serviceRoleKey);
+  const imageLimits = await getMonthlyImageLimits(admin);
+  const targetLimit = isActive ? imageLimits.pro : imageLimits.free;
   const { data: existingSub, error: existingErr } = await admin
     .from('subscriptions')
     .select(
@@ -192,7 +191,7 @@ Deno.serve(async (req) => {
         plan_tier: existingIsPro ? 'pro' : 'free',
         status: existingSub?.status ?? 'inactive',
         is_pro: existingIsPro,
-        images_limit: existingIsPro ? PRO_IMAGE_LIMIT : FREE_IMAGE_LIMIT,
+        images_limit: existingIsPro ? imageLimits.pro : imageLimits.free,
         will_renew: Boolean(existingSub?.will_renew),
         current_period_ends_at: existingSub?.current_period_ends_at ?? null,
       }),
@@ -274,7 +273,7 @@ Deno.serve(async (req) => {
         plan_tier: latestIsPro ? 'pro' : 'free',
         status: latestSub?.status ?? 'inactive',
         is_pro: latestIsPro,
-        images_limit: latestIsPro ? PRO_IMAGE_LIMIT : FREE_IMAGE_LIMIT,
+        images_limit: latestIsPro ? imageLimits.pro : imageLimits.free,
         will_renew: Boolean(latestSub?.will_renew),
         current_period_ends_at: latestSub?.current_period_ends_at ?? null,
       }),

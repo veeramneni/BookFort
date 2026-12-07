@@ -2,7 +2,7 @@ name: bookfort
 description: "BookFort: kids write and illustrate their own picture books"
 publish_to: 'none'
 
-version: 1.0.0+1
+version: 1.0.1+4
 
 environment:
   sdk: ^3.13.7
@@ -21,6 +21,7 @@ dependencies:
   printing: ^5.15.1
   shared_preferences: ^2.5.6
   http: ^1.6.0
+  html: ^0.15.6
   uuid: ^4.6.0
   sign_in_with_apple: ^8.2.0
   purchases_flutter: ^12.1.0
@@ -36,6 +37,7 @@ flutter:
   uses-material-design: true
 
   assets:
+    - landing/privacy.html
     - assets/icon/bookfort_mark.png
     - assets/icon/launch_illustration.png
     - assets/sample/

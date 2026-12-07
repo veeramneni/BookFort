@@ -15,6 +15,7 @@ class CoachBubble extends StatelessWidget {
     required this.onWord,
     required this.onClose,
     this.onMore,
+    this.onReport,
     this.loading = false,
   });
 
@@ -23,6 +24,7 @@ class CoachBubble extends StatelessWidget {
   final ValueChanged<String> onWord;
   final VoidCallback onClose;
   final VoidCallback? onMore;
+  final VoidCallback? onReport;
 
   @override
   Widget build(BuildContext context) {
@@ -59,6 +61,13 @@ class CoachBubble extends StatelessWidget {
                         tooltip: 'Different questions',
                         onPressed: onMore,
                         icon: const Icon(Icons.refresh_rounded, size: 20),
+                      ),
+                    if (onReport != null && !loading && suggestion != null)
+                      IconButton(
+                        visualDensity: VisualDensity.compact,
+                        tooltip: 'Report content',
+                        onPressed: onReport,
+                        icon: const Icon(Icons.flag_outlined, size: 18),
                       ),
                     IconButton(
                       visualDensity: VisualDensity.compact,
@@ -153,6 +162,7 @@ class PolishBubble extends StatelessWidget {
     required this.onAccept,
     required this.onDismiss,
     required this.onClose,
+    this.onReport,
     this.error,
   });
 
@@ -162,6 +172,7 @@ class PolishBubble extends StatelessWidget {
   final ValueChanged<TextFixSuggestion> onAccept;
   final ValueChanged<TextFixSuggestion> onDismiss;
   final VoidCallback onClose;
+  final VoidCallback? onReport;
 
   @override
   Widget build(BuildContext context) {
@@ -206,6 +217,13 @@ class PolishBubble extends StatelessWidget {
                         ),
                       ),
                     ),
+                    if (onReport != null && !loading && error == null)
+                      IconButton(
+                        visualDensity: VisualDensity.compact,
+                        tooltip: 'Report content',
+                        onPressed: onReport,
+                        icon: const Icon(Icons.flag_outlined, size: 18),
+                      ),
                     IconButton(
                       visualDensity: VisualDensity.compact,
                       tooltip: 'Close',

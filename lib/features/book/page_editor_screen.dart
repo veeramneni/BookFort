@@ -1,16 +1,18 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
-import 'package:bookfort/app/age_band_config.dart';
 import 'package:bookfort/app/theme.dart';
 import 'package:bookfort/data/models/book_models.dart';
 import 'package:bookfort/features/book/library_providers.dart';
 import 'package:bookfort/features/family/family_providers.dart';
 import 'package:bookfort/services/ai_service.dart';
+import 'package:bookfort/services/app_config_service.dart';
+import 'package:bookfort/services/content_report_service.dart';
 import 'package:bookfort/ui/coach_bubble.dart';
 import 'package:bookfort/ui/components.dart';
 import 'package:bookfort/ui/history_sheet.dart';
 import 'package:bookfort/ui/illustration_frame.dart';
+import 'package:bookfort/ui/report_content_sheet.dart';
 import 'package:bookfort/ui/voice_button.dart';
 
 class PageEditorScreen extends ConsumerStatefulWidget {
@@ -41,6 +43,7 @@ class _PageEditorScreenState extends ConsumerState<PageEditorScreen> {
   final Map<String, String?> _refPageByPage = {};
   bool _passingTurn = false;
   bool _reopening = false;
+  bool _addingPage = false;
 
   @override
   void dispose() {
@@ -244,21 +247,26 @@ class _PageEditorScreenState extends ConsumerState<PageEditorScreen> {
           .read(libraryProvider.notifier)
           .passTurn(book.id, currentAuthorId);
       if (!mounted) return;
-      if (err != null) {
-        showSpToast(context, err, icon: Icons.info_outline_rounded);
+      if (nextId == null) {
+        if (err != null) {
+          showSpToast(context, err, icon: Icons.info_outline_rounded);
+        }
         return;
       }
-      if (nextId == null) return;
       final nextKid = ref.read(childrenProvider.notifier).byId(nextId);
       if (nextKid != null) {
         ref.read(activeKidProvider.notifier).enter(nextKid);
         showSpToast(
           context,
-          'Turn passed! Hand the device to ${nextKid.nickname} ${nextKid.avatar.emoji}',
-          icon: Icons.celebration_rounded,
+          err != null
+              ? 'Turn passed to ${nextKid.nickname}! $err'
+              : 'Turn passed! Hand the device to ${nextKid.nickname} ${nextKid.avatar.emoji}',
+          icon: err != null
+              ? Icons.info_outline_rounded
+              : Icons.celebration_rounded,
         );
         final updated = ref.read(bookProvider(book.id));
-        if (updated != null) {
+        if (updated != null && updated.pages.isNotEmpty) {
           setState(() => _index = updated.pages.length - 1);
         }
       } else {
@@ -271,6 +279,36 @@ class _PageEditorScreenState extends ConsumerState<PageEditorScreen> {
       }
     } finally {
       if (mounted) setState(() => _passingTurn = false);
+    }
+  }
+
+  Future<void> _addMainPage(Book book, String authorId) async {
+    if (_addingPage) return;
+    setState(() => _addingPage = true);
+    try {
+      final (newPage, err) = await ref
+          .read(libraryProvider.notifier)
+          .insertPageAt(book.id, authorId);
+      if (!mounted) return;
+      if (err != null) {
+        showSpToast(context, err, icon: Icons.info_outline_rounded);
+        return;
+      }
+      if (newPage != null) {
+        final updated = ref.read(bookProvider(book.id));
+        final idx =
+            updated?.pages.indexWhere((p) => p.id == newPage.id) ?? -1;
+        setState(() {
+          if (idx >= 0) {
+            _index = idx;
+          } else if (updated != null && updated.pages.isNotEmpty) {
+            _index = updated.pages.length - 1;
+          }
+          _loadedPageId = null;
+        });
+      }
+    } finally {
+      if (mounted) setState(() => _addingPage = false);
     }
   }
 
@@ -575,18 +613,17 @@ class _PageEditorScreenState extends ConsumerState<PageEditorScreen> {
                           backgroundColor: SpColors.grape,
                           foregroundColor: Colors.white,
                         ),
-                        onPressed: () {
-                          final authorId =
-                              activeKid?.id ??
-                              (book.authors.isNotEmpty
-                                  ? book.authors.first.childId
-                                  : '');
-                          if (authorId.isEmpty) return;
-                          ref
-                              .read(libraryProvider.notifier)
-                              .addPage(book.id, authorId);
-                          setState(() => _index = 0);
-                        },
+                        onPressed: _addingPage
+                            ? null
+                            : () {
+                                final authorId =
+                                    activeKid?.id ??
+                                    (book.authors.isNotEmpty
+                                        ? book.authors.first.childId
+                                        : '');
+                                if (authorId.isEmpty) return;
+                                _addMainPage(book, authorId);
+                              },
                         icon: const Icon(Icons.edit_rounded),
                         label: const Text('Write Your Page'),
                       )
@@ -616,13 +653,16 @@ class _PageEditorScreenState extends ConsumerState<PageEditorScreen> {
         .toList();
     // Strict authorship + published check: a child can only edit/delete/paint
     // their own pages while the book is still in draft.
+    final appConfig = ref.watch(currentAppConfigProvider);
+    final maxMainPages = book.effectiveMaxMainPages(
+      appConfig.maxMainPagesPerBook,
+    );
+    final atPageLimit =
+        maxMainPages != null && book.mainPages.length >= maxMainPages;
     final canEditPage =
         !book.isPublished &&
         (activeKid == null || page.authorChildId == activeKid.id);
-    final canAddPage =
-        !book.isPublished &&
-        isMyTurn &&
-        book.mainPages.length < kMaxMainPagesPerBook;
+    final canAddPage = !book.isPublished && isMyTurn && !atPageLimit;
     final wordCountLabel =
         '${page.wordCount} ${page.wordCount == 1 ? 'word' : 'words'}';
 
@@ -639,6 +679,13 @@ class _PageEditorScreenState extends ConsumerState<PageEditorScreen> {
           emptyHint: page.hasText
               ? 'Tap "Paint This Page" to bring your words to life!'
               : 'Write or speak what happens on Page ${safeIndex + 1}',
+          onReport: () => showReportContentSheet(
+            context,
+            contentType: ReportedContentType.pageIllustration,
+            bookId: book.id,
+            targetId: page.id,
+            outputExcerpt: page.imagePath ?? page.imageRef,
+          ),
         ),
         const SizedBox(height: 12),
         if (book.characters.isNotEmpty)
@@ -890,6 +937,23 @@ class _PageEditorScreenState extends ConsumerState<PageEditorScreen> {
               loading: _coachLoading,
               onWord: (w) => _insertWord(book.id, page.id, w),
               onMore: () => _askHoot(book, page),
+              onReport: () {
+                final s = _coachSuggestion;
+                final excerpt = s == null
+                    ? null
+                    : [
+                        ...s.questions,
+                        if (s.wordIdeas.isNotEmpty)
+                          'Words: ${s.wordIdeas.join(', ')}',
+                      ].join(' | ');
+                showReportContentSheet(
+                  context,
+                  contentType: ReportedContentType.hootResponse,
+                  bookId: book.id,
+                  targetId: page.id,
+                  outputExcerpt: excerpt,
+                );
+              },
               onClose: () => setState(() => _coachOpen = false),
             ),
           ],
@@ -901,6 +965,18 @@ class _PageEditorScreenState extends ConsumerState<PageEditorScreen> {
               error: _polishError,
               onAccept: (fix) => _acceptFix(book.id, page.id, fix),
               onDismiss: _dismissFix,
+              onReport: () {
+                final excerpt = _polishFixes
+                    .map((f) => '${f.original} -> ${f.replacement} (${f.reason})')
+                    .join(' | ');
+                showReportContentSheet(
+                  context,
+                  contentType: ReportedContentType.hootPolish,
+                  bookId: book.id,
+                  targetId: page.id,
+                  outputExcerpt: excerpt,
+                );
+              },
               onClose: () => setState(() => _polishOpen = false),
             ),
           ],
@@ -1105,17 +1181,28 @@ class _PageEditorScreenState extends ConsumerState<PageEditorScreen> {
                       ],
                       if (canAddPage)
                         ActionChip(
-                          avatar: const Icon(Icons.add_rounded, size: 18),
+                          avatar: _addingPage
+                              ? const SizedBox(
+                                  width: 16,
+                                  height: 16,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2,
+                                  ),
+                                )
+                              : const Icon(Icons.add_rounded, size: 18),
                           label: const Text('Add Page'),
-                          onPressed: () {
-                            ref
-                                .read(libraryProvider.notifier)
-                                .addPage(
-                                  book.id,
+                          onPressed: _addingPage
+                              ? null
+                              : () => _addMainPage(
+                                  book,
                                   activeKid?.id ?? page.authorChildId,
-                                );
-                            setState(() => _index = book.pages.length);
-                          },
+                                ),
+                        )
+                      else if (!book.isPublished && isMyTurn && atPageLimit)
+                        Pill(
+                          label: 'Page limit ($maxMainPages)',
+                          icon: Icons.auto_stories_rounded,
+                          color: SpColors.inkSoft,
                         ),
                       if (!book.isPublished &&
                           isMyTurn &&

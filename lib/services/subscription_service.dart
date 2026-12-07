@@ -1,14 +1,19 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:purchases_flutter/purchases_flutter.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import 'package:bookfort/core/env.dart';
+import 'package:bookfort/features/book/library_providers.dart';
 import 'package:bookfort/features/family/family_providers.dart';
+import 'package:bookfort/services/app_config_service.dart';
 
-/// Monthly AI illustration allowances enforced on the backend (`consume_usage_quota`).
-const int kFreeMonthlyImageLimit = 15;
-const int kProMonthlyImageLimit = 100;
+/// Fallback monthly AI illustration allowances used only when backend
+/// `public.app_config` / `get_my_quota_status` has not been fetched yet.
+const int kFreeMonthlyImageLimit = AppConfig.fallbackFreeMonthlyImageLimit;
+const int kProMonthlyImageLimit = AppConfig.fallbackProMonthlyImageLimit;
 
 class ServerQuotaStatus {
   const ServerQuotaStatus({
@@ -144,11 +149,14 @@ class SubscriptionActionResult {
 /// Manages RevenueCat initialization, Supabase user binding (`appUserID`),
 /// server-side subscription & quota sync, purchases, and purchase restoration.
 class SubscriptionService {
-  SubscriptionService({this.client});
+  SubscriptionService({this.client, this.appConfig});
 
   final SupabaseClient Function()? client;
+  final AppConfig Function()? appConfig;
   bool _sdkConfigured = false;
   String? _activeUserId;
+
+  AppConfig get _currentConfig => appConfig?.call() ?? AppConfig.defaults;
 
   bool get isPlatformSupported =>
       !kIsWeb &&
@@ -205,6 +213,8 @@ class SubscriptionService {
         await Purchases.setLogLevel(LogLevel.warn);
       }
       final config = PurchasesConfiguration(apiKeyForCurrentPlatform)
+        ..deviceIdentifierCollectionMode = DeviceIdentifierCollectionMode.manualOnly
+        ..diagnosticsEnabled = false
         ..appUserID = appUserId;
       await Purchases.configure(config);
       _sdkConfigured = true;
@@ -229,18 +239,31 @@ class SubscriptionService {
   }
 
   Future<SubscriptionSnapshot> loadSnapshot({String? appUserId}) async {
-    final serverQuota = await _fetchServerQuota();
+    final config = _currentConfig;
+    final quotaFuture = _fetchServerQuota();
     if (!isConfigured) {
-      return _snapshotFromServerOnly(serverQuota);
+      return _snapshotFromServerOnly(await quotaFuture, appConfig: config);
     }
     try {
       await _ensureConfigured(appUserId: appUserId);
-      final info = await Purchases.getCustomerInfo();
-      final offerings = await Purchases.getOfferings();
-      return _buildSnapshot(info, offerings, serverQuota: serverQuota);
+      final (serverQuota, info, offerings) = await (
+        quotaFuture,
+        Purchases.getCustomerInfo(),
+        Purchases.getOfferings(),
+      ).wait;
+      return _buildSnapshot(
+        info,
+        offerings,
+        serverQuota: serverQuota,
+        appConfig: config,
+      );
     } catch (e) {
       debugPrint('BookFort RevenueCat load error: $e');
-      final fallback = _snapshotFromServerOnly(serverQuota);
+      final serverQuota = await quotaFuture;
+      final fallback = _snapshotFromServerOnly(
+        serverQuota,
+        appConfig: config,
+      );
       return fallback.copyWith(
         isConfigured: true,
         errorMessage: 'Check your connection and tap Refresh to try again.',
@@ -252,6 +275,7 @@ class SubscriptionService {
     SubscriptionPlanOption option, {
     String? appUserId,
   }) async {
+    final config = _currentConfig;
     if (!isConfigured || option.package == null) {
       return const SubscriptionActionResult(
         snapshot: SubscriptionSnapshot.unconfiguredFree,
@@ -265,12 +289,15 @@ class SubscriptionService {
         PurchaseParams.package(option.package!),
       );
       await _syncServerSubscription();
-      final serverQuota = await _fetchServerQuota();
-      final offerings = await Purchases.getOfferings();
+      final (serverQuota, offerings) = await (
+        _fetchServerQuota(),
+        Purchases.getOfferings(),
+      ).wait;
       final snapshot = _buildSnapshot(
         result.customerInfo,
         offerings,
         serverQuota: serverQuota,
+        appConfig: config,
       );
       return SubscriptionActionResult(
         snapshot: snapshot,
@@ -303,6 +330,7 @@ class SubscriptionService {
   }
 
   Future<SubscriptionActionResult> restore({String? appUserId}) async {
+    final config = _currentConfig;
     if (!isConfigured) {
       return const SubscriptionActionResult(
         snapshot: SubscriptionSnapshot.unconfiguredFree,
@@ -314,12 +342,15 @@ class SubscriptionService {
       await _ensureConfigured(appUserId: appUserId);
       final info = await Purchases.restorePurchases();
       await _syncServerSubscription();
-      final serverQuota = await _fetchServerQuota();
-      final offerings = await Purchases.getOfferings();
+      final (serverQuota, offerings) = await (
+        _fetchServerQuota(),
+        Purchases.getOfferings(),
+      ).wait;
       final snapshot = _buildSnapshot(
         info,
         offerings,
         serverQuota: serverQuota,
+        appConfig: config,
       );
       return SubscriptionActionResult(
         snapshot: snapshot,
@@ -358,8 +389,22 @@ class SubscriptionService {
     } catch (_) {}
   }
 
-  SubscriptionSnapshot _snapshotFromServerOnly(ServerQuotaStatus? quota) {
-    if (quota == null) return SubscriptionSnapshot.unconfiguredFree;
+  SubscriptionSnapshot _snapshotFromServerOnly(
+    ServerQuotaStatus? quota, {
+    AppConfig appConfig = AppConfig.defaults,
+  }) {
+    final freeImgLimit = appConfig.freeMonthlyImageLimit;
+    final proImgLimit = appConfig.proMonthlyImageLimit;
+    if (quota == null) {
+      return SubscriptionSnapshot(
+        isConfigured: false,
+        isPro: false,
+        planTitle: 'Free Plan',
+        statusSummary:
+            'Includes $freeImgLimit AI illustrations per month. Upgrade to BookFort Plus for $proImgLimit illustrations/month.',
+        imagesLimit: freeImgLimit,
+      );
+    }
     if (quota.isPro) {
       return SubscriptionSnapshot(
         isConfigured: false,
@@ -380,7 +425,7 @@ class SubscriptionService {
       isPro: false,
       planTitle: 'Free Plan',
       statusSummary:
-          'Includes ${quota.imagesLimit} AI illustrations per month. Upgrade to BookFort Plus for $kProMonthlyImageLimit illustrations/month.',
+          'Includes ${quota.imagesLimit} AI illustrations per month. Upgrade to BookFort Plus for $proImgLimit illustrations/month.',
       imagesUsed: quota.imagesUsed,
       imagesLimit: quota.imagesLimit,
     );
@@ -390,6 +435,7 @@ class SubscriptionService {
     CustomerInfo info,
     Offerings offerings, {
     ServerQuotaStatus? serverQuota,
+    AppConfig appConfig = AppConfig.defaults,
   }) {
     final activeEntitlements = info.entitlements.active;
     final entitlement =
@@ -423,16 +469,17 @@ class SubscriptionService {
         ),
     ];
 
+    final freeImgLimit = appConfig.freeMonthlyImageLimit;
+    final proImgLimit = appConfig.proMonthlyImageLimit;
     final imagesLimit =
-        serverQuota?.imagesLimit ??
-        (isPro ? kProMonthlyImageLimit : kFreeMonthlyImageLimit);
+        serverQuota?.imagesLimit ?? (isPro ? proImgLimit : freeImgLimit);
     final planTitle = isPro ? 'BookFort Plus' : 'Free Plan';
     final statusSummary = isPro
         ? _formatActiveStatus(
             expirationDate: expirationDate,
             willRenew: willRenew,
           )
-        : 'Includes $kFreeMonthlyImageLimit AI illustrations/month. Upgrade to BookFort Plus for $kProMonthlyImageLimit illustrations/month.';
+        : 'Includes $freeImgLimit AI illustrations/month. Upgrade to BookFort Plus for $proImgLimit illustrations/month.';
 
     return SubscriptionSnapshot(
       isConfigured: true,
@@ -505,13 +552,17 @@ class SubscriptionService {
 }
 
 final subscriptionServiceProvider = Provider<SubscriptionService>(
-  (ref) => SubscriptionService(client: () => ref.read(supabaseClientProvider)),
+  (ref) => SubscriptionService(
+    client: () => ref.read(supabaseClientProvider),
+    appConfig: () => ref.read(currentAppConfigProvider),
+  ),
 );
 
 class SubscriptionNotifier extends AsyncNotifier<SubscriptionSnapshot> {
   @override
   Future<SubscriptionSnapshot> build() async {
     final parent = ref.watch(parentProfileProvider).asData?.value;
+    ref.watch(currentAppConfigProvider);
     final appUserId = AppEnv.remote ? parent?.id : null;
     return ref
         .read(subscriptionServiceProvider)
@@ -521,7 +572,11 @@ class SubscriptionNotifier extends AsyncNotifier<SubscriptionSnapshot> {
   Future<void> refresh() async {
     final parent = ref.read(parentProfileProvider).asData?.value;
     final appUserId = AppEnv.remote ? parent?.id : null;
-    state = const AsyncLoading();
+    await ref.read(appConfigProvider.notifier).refresh();
+    if (!ref.mounted) return;
+    if (AppEnv.remote) {
+      unawaited(ref.read(libraryProvider.notifier).refresh());
+    }
     state = await AsyncValue.guard(
       () => ref
           .read(subscriptionServiceProvider)
@@ -539,6 +594,10 @@ class SubscriptionNotifier extends AsyncNotifier<SubscriptionSnapshot> {
         .purchase(option, appUserId: appUserId);
     if (ref.mounted) {
       state = AsyncData(result.snapshot);
+      unawaited(ref.read(appConfigProvider.notifier).refresh());
+      if (AppEnv.remote) {
+        unawaited(ref.read(libraryProvider.notifier).refresh());
+      }
     }
     return result;
   }
@@ -551,6 +610,10 @@ class SubscriptionNotifier extends AsyncNotifier<SubscriptionSnapshot> {
         .restore(appUserId: appUserId);
     if (ref.mounted) {
       state = AsyncData(result.snapshot);
+      unawaited(ref.read(appConfigProvider.notifier).refresh());
+      if (AppEnv.remote) {
+        unawaited(ref.read(libraryProvider.notifier).refresh());
+      }
     }
     return result;
   }
