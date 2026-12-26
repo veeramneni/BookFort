@@ -20,6 +20,11 @@ class AppEnv {
     defaultValue: 'pro',
   );
 
+  /// Optional numeric Apple App Store ID (e.g. `6741234567`) used by Settings'
+  /// "Rate BookFort" button to open the App Store review page directly.
+  /// Native in-app review prompts (`requestReview`) do not require this.
+  static const appleAppStoreId = String.fromEnvironment('APPLE_APP_STORE_ID');
+
   static bool get isConfigured =>
       supabaseUrl.isNotEmpty && supabasePublishableKey.isNotEmpty;
 

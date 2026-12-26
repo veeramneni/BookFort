@@ -42,10 +42,21 @@ const _sampleMsg =
 const _saveFailMsg =
     'We could not save that. Check your connection and try again.';
 
+const freeIllustrationLimit =
+    'All illustrations for this month are used up! Ask a grown-up to check Parent Studio → Settings for BookFort Plus.';
+const plusIllustrationLimit =
+    'Your family has used all its Plus illustrations. More are available on the first of next month.';
+
 String _friendlyAiError(Object e, String fallback) {
   final m = e.toString().toLowerCase();
-  if (m.contains('quota')) {
-    return 'All illustrations for this month are used up! Ask a grown-up to check Parent Studio → Settings for BookFort Plus.';
+  // Only the two monthly limit messages from _shared/auth.ts are paywall
+  // signals. Database errors and Vertex quota errors are retryable failures.
+  final message = e is StateError ? e.message.toLowerCase() : m;
+  if (message.startsWith('monthly free plan illustration quota (')) {
+    return freeIllustrationLimit;
+  }
+  if (message.startsWith('monthly bookfort plus illustration quota (')) {
+    return plusIllustrationLimit;
   }
   if (m.contains('consent')) {
     return 'A grown-up needs to finish consent in Parent Studio first.';
@@ -672,15 +683,11 @@ class LibraryNotifier extends Notifier<List<Book>> {
     });
     if (_remote) {
       final parent = ref.watch(parentProfileProvider).asData?.value;
-      final sample = buildSampleBook(
-        authorId: 'sample-author',
-        authorName: 'Maya',
-      );
       if (parent != null && parent.hasVerifiedConsent) {
         _loadPersistedDrafts();
         Future.microtask(refresh);
       }
-      return [sample];
+      return const [];
     }
     final store = ref.watch(localStoreProvider);
     final saved = store.readBooks().map(Book.fromJson).toList();

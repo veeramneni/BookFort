@@ -52,6 +52,7 @@ class _ParentalGateDialogState extends State<_ParentalGateDialog> {
   @override
   Widget build(BuildContext context) {
     return AlertDialog(
+      scrollable: true,
       title: const Text('Grown-up Check'),
       content: Column(
         mainAxisSize: MainAxisSize.min,

@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:bookfort/app/theme.dart';
+import 'package:bookfort/features/book/illustration_quota.dart';
 import 'package:bookfort/data/models/book_models.dart';
 import 'package:bookfort/features/book/library_providers.dart';
 import 'package:bookfort/features/family/family_providers.dart';
@@ -81,6 +82,44 @@ class _CharacterStudioScreenState extends ConsumerState<CharacterStudioScreen> {
     });
   }
 
+  bool _painting = false;
+  String? _paintingCharacterId;
+
+  bool get _current => mounted && (ModalRoute.of(context)?.isCurrent ?? true);
+
+  Future<void> _paint(
+    Future<String?> Function() action, {
+    String? characterId,
+  }) async {
+    if (_painting) return;
+    final bookId = widget.bookId;
+    setState(() {
+      _painting = true;
+      _paintingCharacterId = characterId;
+    });
+    try {
+      await runIllustration(
+        context: context,
+        ref: ref,
+        isCurrent: () => widget.bookId == bookId,
+        action: action,
+        onLimit: () {
+          setState(() {
+            _saving = false;
+            _paintingCharacterId = null;
+          });
+        },
+      );
+    } finally {
+      if (mounted) {
+        setState(() {
+          _painting = false;
+          _paintingCharacterId = null;
+        });
+      }
+    }
+  }
+
   Future<void> _addCharacter(String authorId) async {
     if (_saving) return;
     final submittedName = _nameController.text;
@@ -99,35 +138,32 @@ class _CharacterStudioScreenState extends ConsumerState<CharacterStudioScreen> {
     });
 
     try {
-      final err = await ref
-          .read(libraryProvider.notifier)
-          .addCharacter(
-            bookId: widget.bookId,
-            name: name,
-            species: species.isEmpty ? 'Adventurer' : species,
-            description: desc,
-            createdBy: authorId,
-            onSaved: () {
-              if (!mounted) return;
-              // Only clear each field if it still holds the submitted value, so
-              // newer input can never be erased by an earlier slow save.
-              if (_nameController.text == submittedName) {
-                _nameController.clear();
-              }
-              if (_speciesController.text == submittedSpecies) {
-                _speciesController.clear();
-              }
-              if (_descController.text == submittedDesc) {
-                _descController.clear();
-              }
-              setState(() => _saving = false);
-            },
-          );
-      if (err != null &&
-          mounted &&
-          (ModalRoute.of(context)?.isCurrent ?? true)) {
-        showSpToast(context, err, icon: Icons.info_outline_rounded);
-      }
+      await _paint(
+        () => ref
+            .read(libraryProvider.notifier)
+            .addCharacter(
+              bookId: widget.bookId,
+              name: name,
+              species: species.isEmpty ? 'Adventurer' : species,
+              description: desc,
+              createdBy: authorId,
+              onSaved: () {
+                if (!mounted) return;
+                // Only clear each field if it still holds the submitted value, so
+                // newer input can never be erased by an earlier slow save.
+                if (_nameController.text == submittedName) {
+                  _nameController.clear();
+                }
+                if (_speciesController.text == submittedSpecies) {
+                  _speciesController.clear();
+                }
+                if (_descController.text == submittedDesc) {
+                  _descController.clear();
+                }
+                setState(() => _saving = false);
+              },
+            ),
+      );
     } finally {
       if (mounted && _saving) {
         setState(() => _saving = false);
@@ -140,18 +176,26 @@ class _CharacterStudioScreenState extends ConsumerState<CharacterStudioScreen> {
     Book book,
     BookCharacter character,
   ) async {
+    final kidId = ref.read(activeKidProvider)?.id;
     final detail = await showDialog<String>(
       context: context,
       builder: (_) => _AddCharacterDetailDialog(characterName: character.name),
     );
-    if (detail != null && detail.isNotEmpty) {
-      final notifier = ref.read(libraryProvider.notifier);
-      notifier.addCharacterDetail(book.id, character.id, detail);
-      final err = await notifier.paintCharacter(book.id, character.id);
-      if (err != null && context.mounted) {
-        showSpToast(context, err, icon: Icons.info_outline_rounded);
-      }
+    if (!_current ||
+        widget.bookId != book.id ||
+        ref.read(activeKidProvider)?.id != kidId ||
+        detail == null ||
+        detail.isEmpty) {
+      return;
     }
+    final notifier = ref.read(libraryProvider.notifier);
+    if (notifier.byId(book.id)?.characterById(character.id) == null) return;
+    // Adding text is independent of the family's remaining image allowance.
+    notifier.addCharacterDetail(book.id, character.id, detail);
+    await _paint(
+      () => notifier.paintCharacter(book.id, character.id),
+      characterId: character.id,
+    );
   }
 
   @override
@@ -426,10 +470,8 @@ class _CharacterStudioScreenState extends ConsumerState<CharacterStudioScreen> {
                               enabled: !_saving,
                               maxLines: 2,
                               decoration: InputDecoration(
-                                labelText:
-                                    'What do they wear or look like? (Speak or type)',
-                                hintText:
-                                    'Tiny wings, yellow knitted scarf, friendly eyes...',
+                                labelText: 'What do they wear or look like? (Speak or type)',
+                                hintText: 'Tiny wings, yellow knitted scarf, friendly eyes...',
                                 errorText: _error,
                               ),
                             ),
@@ -448,7 +490,7 @@ class _CharacterStudioScreenState extends ConsumerState<CharacterStudioScreen> {
                           backgroundColor: SpColors.grape,
                           foregroundColor: Colors.white,
                         ),
-                        onPressed: _saving
+                        onPressed: _saving || _painting
                             ? null
                             : () => _addCharacter(activeKid?.id ?? 'kid-maya'),
                         icon: _saving
@@ -542,7 +584,9 @@ class _CharacterStudioScreenState extends ConsumerState<CharacterStudioScreen> {
                                       bookId: book.id,
                                       targetId: ch.id,
                                       outputExcerpt:
-                                          ch.imagePath ?? ch.imageRef ?? ch.name,
+                                          ch.imagePath ??
+                                          ch.imageRef ??
+                                          ch.name,
                                     ),
                                   ),
                                 ),
@@ -578,11 +622,15 @@ class _CharacterStudioScreenState extends ConsumerState<CharacterStudioScreen> {
                                             horizontal: 10,
                                           ),
                                         ),
-                                        onPressed: () => _promptCoAuthorDetail(
-                                          context,
-                                          book,
-                                          ch,
-                                        ),
+                                        onPressed:
+                                            _painting ||
+                                                ch.status == GenStatus.working
+                                            ? null
+                                            : () => _promptCoAuthorDetail(
+                                                context,
+                                                book,
+                                                ch,
+                                              ),
                                         icon: const Icon(
                                           Icons.add_reaction_outlined,
                                           size: 16,
@@ -602,13 +650,27 @@ class _CharacterStudioScreenState extends ConsumerState<CharacterStudioScreen> {
                                     ),
                                     IconButton(
                                       tooltip: 'Repaint',
-                                      onPressed: () => ref
-                                          .read(libraryProvider.notifier)
-                                          .paintCharacter(book.id, ch.id),
-                                      icon: const Icon(
-                                        Icons.refresh_rounded,
-                                        color: SpColors.grape,
-                                      ),
+                                      onPressed:
+                                          _painting ||
+                                              ch.status == GenStatus.working
+                                          ? null
+                                          : () => _paint(
+                                              () => ref
+                                                  .read(
+                                                    libraryProvider.notifier,
+                                                  )
+                                                  .paintCharacter(
+                                                    book.id,
+                                                    ch.id,
+                                                  ),
+                                              characterId: ch.id,
+                                            ),
+                                      icon: _paintingCharacterId == ch.id
+                                          ? illustrationProgress
+                                          : const Icon(
+                                              Icons.refresh_rounded,
+                                              color: SpColors.grape,
+                                            ),
                                     ),
                                   ],
                                 ),

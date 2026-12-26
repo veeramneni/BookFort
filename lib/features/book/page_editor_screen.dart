@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:bookfort/app/theme.dart';
 import 'package:bookfort/data/models/book_models.dart';
+import 'package:bookfort/features/book/illustration_quota.dart';
 import 'package:bookfort/features/book/library_providers.dart';
 import 'package:bookfort/features/family/family_providers.dart';
 import 'package:bookfort/services/ai_service.dart';
@@ -28,6 +29,7 @@ class _PageEditorScreenState extends ConsumerState<PageEditorScreen> {
   final _textController = TextEditingController();
   final _artNoteController = TextEditingController();
   String? _loadedPageId;
+  final _pendingPaints = <String>{};
   HelperSuggestion? _coachSuggestion;
   bool _coachOpen = false;
   bool _coachLoading = false;
@@ -173,19 +175,42 @@ class _PageEditorScreenState extends ConsumerState<PageEditorScreen> {
   }
 
   Future<void> _paintPage(Book book, StoryPage page) async {
-    final refPage = _referencePageId == null
-        ? null
-        : book.pages.where((p) => p.id == _referencePageId).firstOrNull;
-    final err = await ref
-        .read(libraryProvider.notifier)
-        .illustratePage(
+    if (_pendingPaints.contains(page.id) || page.status == GenStatus.working) {
+      return;
+    }
+    if (!page.hasText) {
+      showSpToast(context, 'Write a few words first, then we can paint it!',
+          icon: Icons.info_outline_rounded);
+      return;
+    }
+    final note = _artNoteController.text.trim();
+    final reference = book.pages
+        .where((p) => p.id == _referencePageId)
+        .firstOrNull;
+    setState(() => _pendingPaints.add(page.id));
+    try {
+      await runIllustration(
+        context: context,
+        ref: ref,
+        isCurrent: () {
+          if (widget.bookId != book.id) {
+            return false;
+          }
+          final latest = ref.read(bookProvider(book.id));
+          return latest != null &&
+              !latest.isPublished &&
+              latest.pages.elementAtOrNull(_index)?.id == page.id;
+        },
+        onLimit: () => setState(() => _pendingPaints.remove(page.id)),
+        action: () => ref.read(libraryProvider.notifier).illustratePage(
           book.id,
           page.id,
-          artNote: _artNoteController.text.trim(),
-          referencePageImagePath: refPage?.imagePath,
-        );
-    if (err != null && mounted && (ModalRoute.of(context)?.isCurrent ?? true)) {
-      showSpToast(context, err, icon: Icons.info_outline_rounded);
+          artNote: note,
+          referencePageImagePath: reference?.imagePath,
+        ),
+      );
+    } finally {
+      if (mounted) setState(() => _pendingPaints.remove(page.id));
     }
   }
 
@@ -873,10 +898,13 @@ class _PageEditorScreenState extends ConsumerState<PageEditorScreen> {
                     backgroundColor: SpColors.grape,
                     foregroundColor: Colors.white,
                   ),
-                  onPressed: page.status == GenStatus.working
+                  onPressed: page.status == GenStatus.working ||
+                          _pendingPaints.contains(page.id)
                       ? null
                       : () => _paintPage(book, page),
-                  icon: const Icon(Icons.brush_rounded),
+                  icon: _pendingPaints.contains(page.id)
+                      ? illustrationProgress
+                      : const Icon(Icons.brush_rounded),
                   label: Text(
                     page.hasImage ? 'Repaint Scene' : 'Paint This Page',
                   ),

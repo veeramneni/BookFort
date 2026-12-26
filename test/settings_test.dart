@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -11,6 +12,7 @@ import 'package:bookfort/features/family/family_providers.dart';
 import 'package:bookfort/features/settings/settings_screen.dart';
 import 'package:bookfort/main.dart';
 import 'package:bookfort/services/account_deletion_service.dart';
+import 'package:bookfort/services/app_config_service.dart';
 import 'package:bookfort/services/app_info_service.dart';
 import 'package:bookfort/services/feedback_service.dart';
 import 'package:bookfort/services/subscription_service.dart';
@@ -45,6 +47,8 @@ class _FakeSubscriptionService extends SubscriptionService {
   _FakeSubscriptionService(this._snapshot);
 
   SubscriptionSnapshot _snapshot;
+  Completer<void>? loadStarted;
+  Completer<void>? loadGate;
   int restoreCalls = 0;
   int logOutCalls = 0;
   String? lastPurchasedId;
@@ -55,8 +59,12 @@ class _FakeSubscriptionService extends SubscriptionService {
   }
 
   @override
-  Future<SubscriptionSnapshot> loadSnapshot({String? appUserId}) async =>
-      _snapshot;
+  Future<SubscriptionSnapshot> loadSnapshot({String? appUserId}) async {
+    final snapshot = _snapshot;
+    loadStarted?.complete();
+    await loadGate?.future;
+    return snapshot;
+  }
 
   @override
   Future<SubscriptionActionResult> purchase(
@@ -129,6 +137,67 @@ class _RecordingAccountDeletionService extends AccountDeletionService {
 }
 
 void main() {
+  test('a delayed Free refresh cannot replace a completed Plus purchase', () async {
+    SharedPreferences.setMockInitialValues({});
+    final prefs = await SharedPreferences.getInstance();
+    final store = _FakeSubscriptionService(SubscriptionSnapshot.unconfiguredFree);
+    final container = ProviderContainer(overrides: [
+      sharedPrefsProvider.overrideWithValue(prefs),
+      subscriptionServiceProvider.overrideWithValue(store),
+    ]);
+    addTearDown(container.dispose);
+    await container.read(parentProfileProvider.future);
+    await container.read(subscriptionProvider.future);
+    final notifier = container.read(subscriptionProvider.notifier);
+    store.loadStarted = Completer<void>();
+    store.loadGate = Completer<void>();
+    final refresh = notifier.refresh();
+    await store.loadStarted!.future;
+    await notifier.purchase(const SubscriptionPlanOption(
+      id: 'monthly', title: 'Monthly', description: 'Plus',
+      priceString: r'$4.99', periodLabel: 'per month',
+    ));
+    expect(container.read(subscriptionProvider).requireValue.isPro, isTrue);
+    store.loadGate!.complete();
+    await refresh;
+    expect(container.read(subscriptionProvider).requireValue.isPro, isTrue);
+  });
+
+  testWidgets('standalone paywall bounds tablet width and opens both legal links',
+      (tester) async {
+    tester.view.physicalSize = const Size(1024, 768);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    SharedPreferences.setMockInitialValues({});
+    final prefs = await SharedPreferences.getInstance();
+    final opened = <Uri>[];
+    await tester.pumpWidget(ProviderScope(
+      overrides: [
+        sharedPrefsProvider.overrideWithValue(prefs),
+        subscriptionServiceProvider.overrideWithValue(
+          _FakeSubscriptionService(SubscriptionSnapshot.unconfiguredFree),
+        ),
+        urlOpenerProvider.overrideWithValue((uri) async {
+          opened.add(uri);
+          return true;
+        }),
+      ],
+      child: MaterialApp(
+        theme: SpTheme.light(),
+        home: const SettingsScreen(subscriptionOnly: true),
+      ),
+    ));
+    await tester.pumpAndSettle();
+    expect(tester.getSize(find.byType(ListView)).width, 680);
+    await tester.tap(find.text('Terms of Service'));
+    await tester.pumpAndSettle();
+    expect(opened, [AppLinks.termsOfService]);
+    await tester.tap(find.text('Privacy Policy'));
+    await tester.pumpAndSettle();
+    expect(find.widgetWithText(AppBar, 'Privacy Policy'), findsOneWidget);
+  });
+
   testWidgets(
     'settings opens from Parent Studio, opens Terms externally and Privacy in-app, submits feedback, and shows app version',
     (tester) async {
@@ -178,6 +247,12 @@ void main() {
             return true;
           }),
           feedbackServiceProvider.overrideWithValue(fakeFeedback),
+          currentAppConfigProvider.overrideWithValue(
+            const AppConfig(isLoadedFromServer: true, tiers: {
+              'free': {'monthly_image_limit': 125},
+              'pro': {'monthly_image_limit': 125},
+            }),
+          ),
           subscriptionServiceProvider.overrideWithValue(fakeSub),
           appVersionProvider.overrideWith(
             (_) async => const AppVersionInfo(
@@ -213,9 +288,13 @@ void main() {
         matching: find.byType(Scrollable),
       );
       expect(find.text('Free Plan'), findsOneWidget);
-      expect(find.text('4 / 15 used'), findsOneWidget);
+      expect(find.text('4 / 125 used'), findsOneWidget);
+      expect(find.textContaining('both include 125'), findsOneWidget);
+      expect(find.text('125 illustrations per month'), findsNWidgets(2));
+      expect(find.text('100 illustrations/month'), findsNothing);
+      expect(find.text('Save 35%'), findsOneWidget);
       expect(find.text('Best Value'), findsOneWidget);
-      await tester.drag(listScrollable, const Offset(0, -240));
+      await Scrollable.ensureVisible(tester.element(find.text('Restore Purchases')), alignment: 0.7);
       await tester.pumpAndSettle();
       await tester.tap(find.text('Restore Purchases'));
       await tester.pumpAndSettle();
@@ -225,7 +304,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(fakeSub.lastPurchasedId, 'annual');
       expect(find.text('BookFort Plus'), findsOneWidget);
-      expect(find.text('4 / 100 used'), findsOneWidget);
+      expect(find.text('4 / 125 used'), findsOneWidget);
       expect(find.text('Manage Subscription'), findsOneWidget);
 
       // Leave Feedback flow.

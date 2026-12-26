@@ -11,13 +11,50 @@ import 'package:bookfort/features/auth/onboarding_providers.dart';
 import 'package:bookfort/features/book/library_providers.dart';
 import 'package:bookfort/features/family/family_providers.dart';
 import 'package:bookfort/features/family/invite_dialogs.dart';
+import 'package:bookfort/services/review_service.dart';
 import 'package:bookfort/services/subscription_service.dart';
 import 'package:bookfort/ui/avatar_picker.dart';
 import 'package:bookfort/ui/components.dart';
 import 'package:bookfort/ui/history_sheet.dart';
 
-class FamilyHubScreen extends ConsumerWidget {
+class FamilyHubScreen extends ConsumerStatefulWidget {
   const FamilyHubScreen({super.key});
+
+  @override
+  ConsumerState<FamilyHubScreen> createState() => _FamilyHubScreenState();
+}
+
+class _FamilyHubScreenState extends ConsumerState<FamilyHubScreen> {
+  bool _engagementReviewChecked = false;
+  bool _engagementReviewScheduled = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _scheduleEngagementReviewCheck();
+  }
+
+  void _scheduleEngagementReviewCheck() {
+    if (_engagementReviewChecked || _engagementReviewScheduled) return;
+    _engagementReviewScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _engagementReviewScheduled = false;
+      if (!mounted || _engagementReviewChecked) return;
+      if (ModalRoute.of(context)?.isCurrent != true) return;
+      final children = ref.read(childrenProvider);
+      final books = ref.read(libraryProvider);
+      if (children.isEmpty || !ReviewService.hasEnoughEngagement(books)) {
+        return;
+      }
+      _engagementReviewChecked = true;
+      ref
+          .read(reviewServiceProvider)
+          .maybeRequestReviewForParentStudio(
+            books: books,
+            hasChildren: children.isNotEmpty,
+          );
+    });
+  }
 
   Future<void> _openAddChildDialog(BuildContext context, WidgetRef ref) async {
     final firstAuthor = ref.read(childrenProvider).isEmpty;
@@ -28,11 +65,21 @@ class FamilyHubScreen extends ConsumerWidget {
     );
   }
 
-  Future<void> _exportBookPdf(BuildContext context, WidgetRef ref, Book book) =>
-      exportBookPdfWithRecovery(context, ref, book);
+  Future<void> _exportBookPdf(
+    BuildContext context,
+    WidgetRef ref,
+    Book book,
+  ) async {
+    final exported = await exportBookPdfWithRecovery(context, ref, book);
+    if (exported && mounted) {
+      await ref
+          .read(reviewServiceProvider)
+          .maybeRequestReviewAfterPdfExport(book: book);
+    }
+  }
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  Widget build(BuildContext context) {
     final children = ref.watch(childrenProvider);
     final books = ref.watch(libraryProvider);
     final pendingDraft = ref.watch(pendingChildDraftProvider);
@@ -40,6 +87,20 @@ class FamilyHubScreen extends ConsumerWidget {
     // Pre-warm subscription state so opening Settings renders immediately
     // without a visible loading jump.
     ref.listen(subscriptionProvider, (_, _) {});
+    ref.listen<List<Book>>(libraryProvider, (_, next) {
+      if (!_engagementReviewChecked &&
+          ref.read(childrenProvider).isNotEmpty &&
+          ReviewService.hasEnoughEngagement(next)) {
+        _scheduleEngagementReviewCheck();
+      }
+    });
+    ref.listen<List<ChildProfile>>(childrenProvider, (_, next) {
+      if (!_engagementReviewChecked &&
+          next.isNotEmpty &&
+          ReviewService.hasEnoughEngagement(ref.read(libraryProvider))) {
+        _scheduleEngagementReviewCheck();
+      }
+    });
     final t = Theme.of(context).textTheme;
     final width = MediaQuery.sizeOf(context).width;
     final compactAppBar = width < 520;

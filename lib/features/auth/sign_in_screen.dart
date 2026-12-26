@@ -276,7 +276,7 @@ class _SignInScreenState extends ConsumerState<SignInScreen> {
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     const Pill(
-                      label: 'Sample Book',
+                      label: 'Sample by BookFort',
                       icon: Icons.auto_stories_rounded,
                       color: SpColors.grape,
                     ),

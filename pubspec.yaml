@@ -2,7 +2,7 @@ name: bookfort
 description: "BookFort: kids write and illustrate their own picture books"
 publish_to: 'none'
 
-version: 1.0.1+4
+version: 1.0.2+6
 
 environment:
   sdk: ^3.13.7
@@ -27,6 +27,7 @@ dependencies:
   purchases_flutter: ^12.1.0
   url_launcher: ^6.3.3
   package_info_plus: ^10.2.2
+  in_app_review: ^2.0.12
 
 dev_dependencies:
   flutter_test:

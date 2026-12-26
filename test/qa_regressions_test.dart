@@ -24,6 +24,8 @@ import 'package:bookfort/features/auth/consent_screen.dart';
 import 'package:bookfort/features/auth/sample_book_preview_sheet.dart';
 import 'package:bookfort/features/book/book_reader_screen.dart';
 import 'package:bookfort/features/book/character_studio_screen.dart';
+import 'package:bookfort/features/book/illustration_quota.dart';
+import 'package:bookfort/features/book/page_editor_screen.dart';
 import 'package:bookfort/features/book/library_providers.dart';
 import 'package:bookfort/features/family/family_hub_screen.dart';
 import 'package:bookfort/features/family/family_providers.dart';
@@ -34,6 +36,7 @@ import 'package:bookfort/services/app_info_service.dart';
 import 'package:bookfort/services/narration_service.dart';
 import 'package:bookfort/services/pdf_service.dart';
 import 'package:bookfort/services/pdf_system_font_io.dart';
+import 'package:bookfort/services/app_config_service.dart';
 import 'package:bookfort/services/subscription_service.dart';
 import 'package:bookfort/ui/book_page_flip_view.dart';
 import 'package:bookfort/ui/components.dart';
@@ -55,6 +58,12 @@ class _FakeCloudBookRepository extends BookRepository {
   Completer<void>? insertCharacterGate;
   int savePageCalls = 0;
   int insertCharacterCalls = 0;
+  List<String> savedDetails = [];
+
+  @override
+  Future<void> updateCharacterDetails(String characterId, List<String> details) async {
+    savedDetails = List.of(details);
+  }
 
   @override
   Future<List<Book>> fetchBooks() async => [
@@ -185,6 +194,28 @@ class _CountingAiService extends AiService {
     return resolvedUrlOverride ?? 'asset:assets/sample/page_1.jpg';
   }
 
+  String? pageError;
+
+  @override
+  Future<IllustrationResult> illustratePage({
+    required Book book,
+    required StoryPage page,
+    String? moderationToken,
+    String? textHash,
+    String? artNote,
+    String? referencePageImagePath,
+  }) {
+    if (pageError != null) throw StateError(pageError!);
+    return super.illustratePage(
+      book: book,
+      page: page,
+      moderationToken: moderationToken,
+      textHash: textHash,
+      artNote: artNote,
+      referencePageImagePath: referencePageImagePath,
+    );
+  }
+
   @override
   Future<CharacterResult> generateCharacter({
     required String bookId,
@@ -201,10 +232,34 @@ class _CountingAiService extends AiService {
   );
 }
 
-class _FakeSubscriptionService extends SubscriptionService {
+class _DelayedConfig extends AppConfigNotifier {
+  _DelayedConfig(this.result);
+  final Future<AppConfig> result;
+
   @override
-  Future<SubscriptionSnapshot> loadSnapshot({String? appUserId}) async =>
-      SubscriptionSnapshot.unconfiguredFree;
+  Future<AppConfig> build() => result;
+}
+
+class _FakeSubscriptionService extends SubscriptionService {
+  int loads = 0;
+  ServerQuotaStatus? quota;
+  Completer<void>? quotaGate;
+  int quotaChecks = 0;
+  @override
+  bool subscriptionSyncPending = false;
+
+  @override
+  Future<ServerQuotaStatus?> fetchServerQuota() async {
+    quotaChecks++;
+    await quotaGate?.future;
+    return quota;
+  }
+
+  @override
+  Future<SubscriptionSnapshot> loadSnapshot({String? appUserId}) async {
+    loads++;
+    return SubscriptionSnapshot.unconfiguredFree;
+  }
 }
 
 int _countPdfPages(Uint8List pdfBytes) {
@@ -337,6 +392,24 @@ void main() {
     PdfService.artworkDownloadTimeoutForTest = null;
     VoiceButton.onDeviceAvailabilityCheckForTest = null;
     NarrationService.cloudNarrateInvokerForTest = null;
+  });
+
+  test('empty cloud library stays empty before and after refresh', () async {
+    final container = ProviderContainer(
+      overrides: [
+        sharedPrefsProvider.overrideWithValue(prefs),
+        isRemoteModeProvider.overrideWithValue(true),
+        bookRepositoryProvider.overrideWithValue(_FakeCloudBookRepository([])),
+        parentProfileProvider.overrideWith(
+          () => _StaticVerifiedParentNotifier(),
+        ),
+      ],
+    );
+    addTearDown(container.dispose);
+    await container.read(parentProfileProvider.future);
+    expect(container.read(libraryProvider), isEmpty);
+    await container.read(libraryProvider.notifier).refresh();
+    expect(container.read(libraryProvider), isEmpty);
   });
 
   group('P1 · Durable cloud drafts survive failed saves and app restarts', () {
@@ -1692,7 +1765,489 @@ void main() {
     );
   });
 
+  Future<ProviderContainer> openIllustrationEditor(
+    WidgetTester tester,
+    _FakeCloudBookRepository repo,
+    _FakeSubscriptionService service,
+    Widget editor, {
+    Future<AppConfig>? delayedConfig,
+    bool enableParentalGates = false,
+  }) async {
+    final container = ProviderContainer(
+      overrides: [
+        if (delayedConfig != null)
+          appConfigProvider.overrideWith(() => _DelayedConfig(delayedConfig)),
+        if (enableParentalGates)
+          parentalGatesEnabledProvider.overrideWithValue(true),
+        currentAppConfigProvider.overrideWithValue(
+          const AppConfig(isLoadedFromServer: true, tiers: {
+            'free': {'monthly_image_limit': 37},
+            'pro': {'monthly_image_limit': 142},
+          }),
+        ),
+        subscriptionServiceProvider.overrideWithValue(service),
+        sharedPrefsProvider.overrideWithValue(prefs),
+        isRemoteModeProvider.overrideWithValue(true),
+        bookRepositoryProvider.overrideWithValue(repo),
+        parentProfileProvider.overrideWith(
+          () => _StaticVerifiedParentNotifier(),
+        ),
+        aiServiceProvider.overrideWith((ref) => _CountingAiService(ref)),
+      ],
+    );
+    addTearDown(container.dispose);
+
+    await container.read(parentProfileProvider.future);
+    container.read(libraryProvider);
+    await container.read(libraryProvider.notifier).refresh();
+    container
+        .read(activeKidProvider.notifier)
+        .enter(
+          const ChildProfile(
+            id: 'child-1',
+            parentId: 'parent-qa-1',
+            nickname: 'Maya',
+            avatarKey: 'dragon',
+            ageBand: AgeBand.ages8to10,
+            pinHash: '',
+          ),
+        );
+
+    await tester.pumpWidget(
+      UncontrolledProviderScope(
+        container: container,
+        child: MaterialApp(
+          theme: SpTheme.light(),
+          home: editor,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    return container;
+  }
+
+  test('config-only changes do not reload the store or quota', () async {
+    final service = _FakeSubscriptionService();
+    final container = ProviderContainer(overrides: [
+      sharedPrefsProvider.overrideWithValue(prefs),
+      subscriptionServiceProvider.overrideWithValue(service),
+      parentProfileProvider.overrideWith(() => _StaticVerifiedParentNotifier()),
+    ]);
+    addTearDown(container.dispose);
+    await container.read(parentProfileProvider.future);
+    await container.read(subscriptionProvider.future);
+    final initial = service.loads;
+    container.invalidate(currentAppConfigProvider);
+    await container.read(subscriptionProvider.future);
+    expect(service.loads, initial);
+    await container.read(subscriptionProvider.notifier).refresh();
+    await container.read(subscriptionProvider.future);
+    expect(service.loads, initial + 1);
+  });
+
+  const exhausted = ServerQuotaStatus(
+    isPro: false, status: 'free', imagesUsed: 37, imagesLimit: 37,
+    willRenew: false,
+  );
+
+  testWidgets('page round trip retains pending paint and falls back to cached limits',
+      (tester) async {
+    final first = _sampleCloudBook();
+    final book = first.copyWith(pages: [
+      first.pages.first,
+      const StoryPage(id: 'second', authorChildId: 'child-1', pageNumber: 2, text: 'Next'),
+    ]);
+    final gate = Completer<AppConfig>();
+    final service = _FakeSubscriptionService()
+      ..quota = exhausted
+      ..quotaGate = Completer<void>();
+    await openIllustrationEditor(
+      tester, _FakeCloudBookRepository([book]), service,
+      PageEditorScreen(bookId: book.id), delayedConfig: gate.future,
+    );
+    final paint = find.text('Paint This Page');
+    await tester.ensureVisible(paint);
+    await tester.tap(paint);
+    await tester.pump();
+    expect(find.byType(CircularProgressIndicator), findsWidgets);
+    Future<void> selectPage(String label, String expectedText) async {
+      final tab = find.text(label).first;
+      await tester.ensureVisible(tab);
+      await tester.tap(tab);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(find.text(expectedText), findsOneWidget);
+    }
+
+    await selectPage('Page 2', 'Next');
+    await selectPage('Page 1', first.pages.first.text);
+    service.quotaGate!.complete();
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 4));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('all 37 illustrations'), findsOneWidget);
+    expect(find.textContaining('142 illustrations per month'), findsOneWidget);
+    gate.complete(AppConfig.defaults);
+    await tester.tap(find.text('Back to story'));
+    await tester.pumpAndSettle();
+
+    service.quotaGate = Completer<void>();
+    await tester.ensureVisible(paint);
+    await tester.tap(paint);
+    await tester.pump();
+    await selectPage('Page 2', 'Next');
+    service.quotaGate!.complete();
+    await tester.pumpAndSettle();
+    expect(service.quotaChecks, 2);
+    expect(find.text('No illustrations left this month'), findsNothing);
+    expect(find.byType(CircularProgressIndicator), findsNothing);
+  });
+
+  testWidgets('adding a character detail saves it once even when repaint is blocked',
+      (tester) async {
+    final book = _sampleCloudBook().copyWith(characters: const [
+      BookCharacter(id: 'char', name: 'Pip', species: 'Dragon',
+        kidDescription: 'Purple', createdByChildId: 'child-1'),
+    ]);
+    final repo = _FakeCloudBookRepository([book]);
+    final service = _FakeSubscriptionService()
+      ..quota = exhausted
+      ..quotaGate = Completer<void>();
+    final container = await openIllustrationEditor(
+      tester, repo, service, CharacterStudioScreen(bookId: book.id),
+    );
+    final detail = find.text('+ Detail');
+    await tester.ensureVisible(detail);
+    await tester.tap(detail);
+    await tester.pumpAndSettle();
+    await tester.enterText(find.descendant(
+      of: find.byType(AlertDialog), matching: find.byType(TextField),
+    ), 'Red boots');
+    await tester.tap(find.text('Add & Repaint'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(repo.savedDetails, ['Red boots']);
+    expect(find.byType(CircularProgressIndicator), findsWidgets);
+    service.quotaGate!.complete();
+    await tester.pumpAndSettle();
+    expect(find.text('Ask a grown-up'), findsOneWidget);
+    await tester.tap(find.text('Back to story'));
+    await tester.pumpAndSettle();
+    final character = container.read(bookProvider(book.id))!.characters.single;
+    expect(character.extraDetails, ['Red boots']);
+    expect((container.read(aiServiceProvider) as _CountingAiService).moderateCalls, 0);
+  });
+
+  testWidgets('operational quota failures and delayed Plus sync never upsell',
+      (tester) async {
+    final book = _sampleCloudBook();
+    final service = _FakeSubscriptionService();
+    final container = await openIllustrationEditor(
+      tester, _FakeCloudBookRepository([book]), service,
+      PageEditorScreen(bookId: book.id),
+    );
+    final ai = container.read(aiServiceProvider) as _CountingAiService;
+    final paint = find.text('Paint This Page');
+    for (final error in [
+      'Failed to verify usage quota',
+      'Failed to update usage quota',
+      'Vertex image error 429: Quota exceeded',
+    ]) {
+      ai.pageError = error;
+      await tester.ensureVisible(paint);
+      await tester.tap(paint);
+      await tester.pumpAndSettle();
+      expect(find.textContaining('paintbrush slipped'), findsOneWidget);
+      expect(find.text('Ask a grown-up'), findsNothing);
+      await tester.pump(const Duration(seconds: 8));
+      await tester.pumpAndSettle();
+    }
+    service.subscriptionSyncPending = true;
+    service.quota = const ServerQuotaStatus(
+      isPro: false, status: 'free', imagesUsed: 37, imagesLimit: 37,
+      willRenew: false,
+    );
+    await tester.ensureVisible(paint);
+    await tester.tap(paint);
+    await tester.pumpAndSettle();
+    expect(find.text(subscriptionSyncWarning), findsOneWidget);
+    expect(find.text('Ask a grown-up'), findsNothing);
+    expect(ai.moderateCalls, 3);
+  });
+
+  testWidgets('a timed-out Plus sync stops before moderation and ignores late completion',
+      (tester) async {
+    final book = _sampleCloudBook();
+    final service = _FakeSubscriptionService()
+      ..subscriptionSyncPending = true
+      ..quotaGate = Completer<void>();
+    final container = await openIllustrationEditor(
+      tester, _FakeCloudBookRepository([book]), service,
+      PageEditorScreen(bookId: book.id),
+    );
+    final ai = container.read(aiServiceProvider) as _CountingAiService;
+    final paint = find.text('Paint This Page');
+    await tester.ensureVisible(paint);
+    await tester.tap(paint);
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 5));
+    await tester.pumpAndSettle();
+    expect(find.text(subscriptionSyncWarning), findsOneWidget);
+    expect(find.text('Ask a grown-up'), findsNothing);
+    expect(ai.moderateCalls, 0);
+    expect(find.byType(CircularProgressIndicator), findsNothing);
+
+    service.subscriptionSyncPending = false;
+    service.quotaGate!.complete();
+    await tester.pump(const Duration(seconds: 8));
+    await tester.pumpAndSettle();
+    expect(ai.moderateCalls, 0);
+    // Only an explicit retry may start generation after sync completes.
+    ai.pageError = 'Simulated failure';
+    await tester.tap(paint);
+    await tester.pumpAndSettle();
+    expect(ai.moderateCalls, 1);
+  });
+
+  testWidgets(
+    'pending Plus sync shows warning immediately without waiting on appConfig',
+    (tester) async {
+      final book = _sampleCloudBook();
+      final stalledConfig = Completer<AppConfig>();
+      final service = _FakeSubscriptionService()
+        ..subscriptionSyncPending = true
+        ..quota = exhausted;
+      await openIllustrationEditor(
+        tester,
+        _FakeCloudBookRepository([book]),
+        service,
+        PageEditorScreen(bookId: book.id),
+        delayedConfig: stalledConfig.future,
+      );
+      final paint = find.text('Paint This Page');
+      await tester.ensureVisible(paint);
+      await tester.tap(paint);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+      expect(find.text(subscriptionSyncWarning), findsOneWidget);
+      expect(find.text('Ask a grown-up'), findsNothing);
+      stalledConfig.complete(AppConfig.defaults);
+      await tester.pump(const Duration(seconds: 8));
+      await tester.pumpAndSettle();
+    },
+  );
+
+  testWidgets(
+    'paywall enforces parental gate cancel and pass on short viewport and shows legal links',
+    (tester) async {
+      tester.view.physicalSize = const Size(390, 600);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final book = _sampleCloudBook();
+      final service = _FakeSubscriptionService()..quota = exhausted;
+      await openIllustrationEditor(
+        tester,
+        _FakeCloudBookRepository([book]),
+        service,
+        PageEditorScreen(bookId: book.id),
+        enableParentalGates: true,
+      );
+
+      final paint = find.text('Paint This Page');
+      await tester.ensureVisible(paint);
+      await tester.tap(paint);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Ask a grown-up'));
+      await tester.pumpAndSettle();
+      expect(find.text('Grown-up Check'), findsOneWidget);
+
+      // Cancelling the parental gate stays in the editor.
+      await tester.tap(find.text('Cancel'));
+      await tester.pumpAndSettle();
+      expect(find.text('Terms of Service'), findsNothing);
+
+      // Re-open, submit a wrong answer (verifying scrollable dialog doesn't
+      // overflow), then solve the new prompt to reach BookFort Plus.
+      await tester.ensureVisible(paint);
+      await tester.tap(paint);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Ask a grown-up'));
+      await tester.pumpAndSettle();
+
+      final answerField = find.descendant(
+        of: find.byType(AlertDialog),
+        matching: find.byType(TextField),
+      );
+      await tester.enterText(answerField, '0');
+      await tester.tap(find.text('Unlock'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('Not quite'), findsOneWidget);
+
+      final promptFinder = find.textContaining('What is (');
+      final promptText = tester.widget<Text>(promptFinder).data!;
+      final match = RegExp(r'What is \((\d+) × (\d+)\) \+ (\d+)\?').firstMatch(
+        promptText,
+      )!;
+      final expected =
+          int.parse(match.group(1)!) * int.parse(match.group(2)!) +
+          int.parse(match.group(3)!);
+
+      await tester.enterText(answerField, '$expected');
+      await tester.tap(find.text('Unlock'));
+      await tester.pumpAndSettle();
+
+      expect(find.text('BookFort Plus'), findsWidgets);
+      expect(find.text('Terms of Service'), findsOneWidget);
+      expect(find.text('Privacy Policy'), findsOneWidget);
+    },
+  );
+
+  for (final repaint in [false, true]) {
+    final label = repaint ? 'Repaint Scene' : 'Paint This Page';
+    testWidgets('$label checks quota before moderation and handles server limits',
+        (tester) async {
+      tester.view.physicalSize = repaint ? const Size(390, 600) : const Size(800, 600);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final draft = _sampleCloudBook();
+      final book = repaint
+          ? draft.copyWith(pages: [
+              draft.pages.single.copyWith(imageRef: 'asset:assets/sample/page_1.jpg'),
+            ])
+          : draft;
+      final repo = _FakeCloudBookRepository([book]);
+      final service = _FakeSubscriptionService()
+        ..quotaGate = Completer<void>()
+        ..quota = const ServerQuotaStatus(
+          isPro: false, status: 'free', imagesUsed: 37, imagesLimit: 37,
+          willRenew: false,
+        );
+      final container = await openIllustrationEditor(
+        tester, repo, service, PageEditorScreen(bookId: book.id),
+      );
+      final ai = container.read(aiServiceProvider) as _CountingAiService;
+      final button = find.text(label);
+      await tester.ensureVisible(button);
+      await tester.tap(button);
+      await tester.tap(button);
+      expect(service.quotaChecks, 1);
+      service.quotaGate!.complete();
+      await tester.pumpAndSettle();
+      expect(ai.moderateCalls, 0);
+      expect(find.textContaining('all 37 illustrations'), findsOneWidget);
+      await tester.tap(find.text('Ask a grown-up'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('142 illustrations per month'), findsOneWidget);
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+
+      // A second device can consume the final credit after the client check.
+      service.quota = null;
+      ai.pageError = repaint
+          ? 'Monthly BookFort Plus illustration quota (142) reached'
+          : 'Monthly Free plan illustration quota (37) reached';
+      await tester.ensureVisible(button);
+      await tester.tap(button);
+      await tester.pumpAndSettle();
+      expect(ai.moderateCalls, 1);
+      expect(find.text('No illustrations left this month'), findsOneWidget);
+      expect(find.text('Ask a grown-up'), repaint ? findsNothing : findsOneWidget);
+      final page = container.read(bookProvider(book.id))!.pages.single;
+      expect(page.text, draft.pages.single.text);
+      expect(page.imageRef, book.pages.single.imageRef);
+    });
+  }
+
   group('P2 · Character Studio preserves form inputs on failed cloud save', () {
+    testWidgets(
+      'quota blocks duplicate submissions, preserves input and opens only the family plan',
+      (tester) async {
+        tester.view.physicalSize = const Size(500, 900);
+        tester.view.devicePixelRatio = 1;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+
+        final book = _sampleCloudBook();
+        final repo = _FakeCloudBookRepository([book]);
+        final service = _FakeSubscriptionService()
+          ..quota = const ServerQuotaStatus(
+            isPro: false,
+            status: 'free',
+            imagesUsed: 37,
+            imagesLimit: 37,
+            willRenew: false,
+          );
+
+        final container = await openIllustrationEditor(
+          tester, repo, service, CharacterStudioScreen(bookId: book.id),
+        );
+
+        final fields = find.byType(TextField);
+        await tester.enterText(fields.at(0), 'Pip');
+        await tester.enterText(fields.at(1), 'Purple Dragon');
+        await tester.enterText(fields.at(2), 'Tiny wings and a yellow scarf');
+        await tester.pumpAndSettle();
+
+        final submitBtn = find.text('Lock & Paint Character Sheet');
+        await tester.ensureVisible(submitBtn);
+        service.quotaGate = Completer<void>();
+        await tester.tap(submitBtn);
+        await tester.tap(submitBtn);
+        expect(service.quotaChecks, 1);
+        service.quotaGate!.complete();
+        await tester.pumpAndSettle();
+
+        expect(repo.insertCharacterCalls, 0);
+        expect(find.text('No illustrations left this month'), findsOneWidget);
+        expect(find.textContaining('all 37 illustrations'), findsOneWidget);
+        expect(find.textContaining('142 illustrations per month'), findsOneWidget);
+        await tester.tap(find.text('Ask a grown-up'));
+        await tester.pumpAndSettle();
+        expect(find.text('BookFort Plus'), findsWidgets);
+        expect(find.text('Feedback'), findsNothing);
+        expect(find.textContaining('Free includes 37 illustrations'), findsOneWidget);
+        expect(find.textContaining('142 illustrations per month'), findsOneWidget);
+        expect(find.text('37 / month'), findsOneWidget);
+        await tester.pageBack();
+        await tester.pumpAndSettle();
+        expect(tester.widget<TextField>(fields.first).controller!.text, 'Pip');
+        service.quota = const ServerQuotaStatus(
+          isPro: true,
+          status: 'active',
+          imagesUsed: 142,
+          imagesLimit: 142,
+          willRenew: true,
+        );
+        await tester.ensureVisible(submitBtn);
+        await tester.tap(submitBtn);
+        await tester.pumpAndSettle();
+        expect(find.textContaining('all 142 illustrations'), findsOneWidget);
+        expect(find.text('Ask a grown-up'), findsNothing);
+        expect(repo.insertCharacterCalls, 0);
+        await tester.tap(find.text('Back to story'));
+        await tester.pumpAndSettle();
+
+        final exhausted = service.quota;
+        service.quota = null;
+        await tester.ensureVisible(submitBtn);
+        await tester.tap(submitBtn);
+        await tester.pumpAndSettle();
+        expect(repo.insertCharacterCalls, 1);
+        final ai = container.read(aiServiceProvider) as _CountingAiService;
+        expect(ai.moderateCalls, 1);
+        service.quota = exhausted;
+        final repaint = find.byTooltip('Repaint');
+        await tester.ensureVisible(repaint);
+        await tester.tap(repaint);
+        await tester.pumpAndSettle();
+        expect(find.textContaining('all 142 illustrations'), findsOneWidget);
+        expect(ai.moderateCalls, 1);
+      },
+    );
+
     testWidgets(
       'failed insert keeps all three fields intact; subsequent success clears them',
       (tester) async {

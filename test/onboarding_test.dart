@@ -245,6 +245,7 @@ void main() {
       await tester.ensureVisible(find.text('Peek inside a sample book'));
       await tester.tap(find.text('Peek inside a sample book'));
       await tester.pumpAndSettle();
+      expect(find.text('Sample book by BookFort'), findsOneWidget);
       expect(find.text('Page 1 of 6'), findsOneWidget);
       await tester.tap(find.byTooltip('Close preview'));
       await tester.pumpAndSettle();

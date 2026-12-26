@@ -234,7 +234,9 @@ class _KidHomeScreenState extends ConsumerState<KidHomeScreen>
         foregroundColor: Colors.white,
         onPressed: () => context.push('/kid/new-book'),
         icon: const Icon(Icons.auto_fix_high_rounded),
-        label: const Text('Start a New Book'),
+        label: Text(
+          books.isEmpty ? 'Create your first book' : 'Start a New Book',
+        ),
       ),
       body: Center(
         child: ConstrainedBox(

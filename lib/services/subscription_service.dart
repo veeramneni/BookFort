@@ -146,6 +146,83 @@ class SubscriptionActionResult {
   final bool canceled;
 }
 
+const subscriptionSyncWarning =
+    'BookFort Plus is still syncing. No need to buy again. '
+    'Refresh your subscription in Settings in a moment.';
+
+/// Scoped to one signed-in family. A sync supersedes a read that started
+/// before the store transaction, even if that read completes last.
+class SubscriptionQuota {
+  SubscriptionQuota({required this.read, required this.sync});
+
+  final Future<ServerQuotaStatus?> Function() read;
+  final Future<void> Function() sync;
+  Future<ServerQuotaStatus?>? _request;
+  bool _syncing = false;
+  bool _pending = false;
+  bool get pending => _pending;
+
+  Future<ServerQuotaStatus?> fetch() => _request ?? _start();
+
+  int _generation = 0;
+
+  // Capture after starting this refresh's own quota retry. A newer refresh
+  // or store transaction invalidates the associated RevenueCat result.
+  int beginRefresh() => ++_generation;
+
+  Future<ServerQuotaStatus?> applyStoreStatus({
+    required int generation,
+    required bool active,
+    required bool wasPending,
+    required ServerQuotaStatus? quota,
+  }) async {
+    if (generation != _generation) return fetch();
+    if (active && quota?.isPro != true && !wasPending) {
+      return reconcile(expectsPlus: true);
+    }
+    if (!active && quota?.isPro == false) _pending = false;
+    return quota;
+  }
+
+  Future<ServerQuotaStatus?> reconcile({required bool expectsPlus}) {
+    // Even a purchase joining an existing sync supersedes earlier snapshots.
+    _generation++;
+    if (_syncing) {
+      _pending = _pending || expectsPlus;
+      return _request!;
+    }
+    _pending = expectsPlus;
+    return _start(afterSync: true);
+  }
+
+  Future<ServerQuotaStatus?> _start({bool afterSync = false}) {
+    _syncing = afterSync;
+    late final Future<ServerQuotaStatus?> request;
+    request =
+        Future<ServerQuotaStatus?>.microtask(() async {
+          if (afterSync) {
+            try {
+              await sync();
+            } catch (e) {
+              // A webhook may still have applied the change. Verify below.
+              debugPrint('BookFort subscription sync failed: $e');
+            }
+          }
+          if (!identical(_request, request)) return fetch();
+          final quota = await read();
+          if (!identical(_request, request)) return fetch();
+          if (quota?.isPro == true) _pending = false;
+          return quota;
+        }).whenComplete(() {
+          if (identical(_request, request)) {
+            _request = null;
+            _syncing = false;
+          }
+        });
+    return _request = request;
+  }
+}
+
 /// Manages RevenueCat initialization, Supabase user binding (`appUserID`),
 /// server-side subscription & quota sync, purchases, and purchase restoration.
 class SubscriptionService {
@@ -167,8 +244,8 @@ class SubscriptionService {
   String get apiKeyForCurrentPlatform {
     if (kIsWeb) return '';
     return switch (defaultTargetPlatform) {
-      TargetPlatform.iOS || TargetPlatform.macOS =>
-        AppEnv.revenueCatAppleApiKey,
+      TargetPlatform.iOS ||
+      TargetPlatform.macOS => AppEnv.revenueCatAppleApiKey,
       TargetPlatform.android => AppEnv.revenueCatGoogleApiKey,
       _ => '',
     };
@@ -177,10 +254,49 @@ class SubscriptionService {
   bool get isConfigured =>
       isPlatformSupported && apiKeyForCurrentPlatform.isNotEmpty;
 
-  Future<ServerQuotaStatus?> _fetchServerQuota() async {
+  SubscriptionQuota? _quota;
+  String? _quotaUserId;
+
+  SubscriptionQuota? get _familyQuota {
+    if (!AppEnv.remote || client == null) return null;
+    final id = client!().auth.currentUser?.id;
+    if (id != _quotaUserId) {
+      _quotaUserId = id;
+      _quota = id == null
+          ? null
+          : SubscriptionQuota(
+              read: () async => client!().auth.currentUser?.id == id
+                  ? await _readQuota()
+                  : null,
+              sync: () async {
+                if (client!().auth.currentUser?.id == id) {
+                  await client!()
+                      .functions
+                      .invoke('sync-subscription')
+                      .timeout(const Duration(seconds: 8));
+                }
+              },
+            );
+    }
+    return _quota;
+  }
+
+  bool get subscriptionSyncPending => _familyQuota?.pending ?? false;
+
+  Future<ServerQuotaStatus?> fetchServerQuota() {
+    final family = _familyQuota;
+    if (family == null) return Future.value();
+    return family.pending
+        ? family.reconcile(expectsPlus: true)
+        : family.fetch();
+  }
+
+  Future<ServerQuotaStatus?> _readQuota() async {
     if (!AppEnv.remote || client == null) return null;
     try {
-      final raw = await client!().rpc<dynamic>('get_my_quota_status');
+      final raw = await client!()
+          .rpc<dynamic>('get_my_quota_status')
+          .timeout(const Duration(seconds: 5));
       if (raw is Map<String, dynamic>) {
         return ServerQuotaStatus.fromJson(raw);
       }
@@ -193,15 +309,17 @@ class SubscriptionService {
     return null;
   }
 
-  /// Triggers the server-side `sync-subscription` Edge Function so Postgres
-  /// `public.subscriptions` and `usage_quotas.images_limit` update immediately
-  /// after a purchase or restore without waiting for webhooks.
-  Future<void> _syncServerSubscription() async {
-    if (!AppEnv.remote || client == null) return;
+  EntitlementInfo? _entitlement(CustomerInfo info) {
+    final active = info.entitlements.active;
+    return active[AppEnv.revenueCatEntitlementId] ?? active.values.firstOrNull;
+  }
+
+  Future<Offerings?> _availablePlans() async {
     try {
-      await client!().functions.invoke('sync-subscription');
+      return await Purchases.getOfferings();
     } catch (e) {
-      debugPrint('BookFort sync-subscription skipped: $e');
+      debugPrint('BookFort store plans unavailable: $e');
+      return null;
     }
   }
 
@@ -213,7 +331,8 @@ class SubscriptionService {
         await Purchases.setLogLevel(LogLevel.warn);
       }
       final config = PurchasesConfiguration(apiKeyForCurrentPlatform)
-        ..deviceIdentifierCollectionMode = DeviceIdentifierCollectionMode.manualOnly
+        ..deviceIdentifierCollectionMode =
+            DeviceIdentifierCollectionMode.manualOnly
         ..diagnosticsEnabled = false
         ..appUserID = appUserId;
       await Purchases.configure(config);
@@ -240,17 +359,32 @@ class SubscriptionService {
 
   Future<SubscriptionSnapshot> loadSnapshot({String? appUserId}) async {
     final config = _currentConfig;
-    final quotaFuture = _fetchServerQuota();
+    final family = _familyQuota;
+    final wasPending = family?.pending == true;
+    final quotaFuture = fetchServerQuota();
+    final generation = family?.beginRefresh();
     if (!isConfigured) {
       return _snapshotFromServerOnly(await quotaFuture, appConfig: config);
     }
     try {
       await _ensureConfigured(appUserId: appUserId);
-      final (serverQuota, info, offerings) = await (
+      final (initialQuota, info, offerings) = await (
         quotaFuture,
         Purchases.getCustomerInfo(),
-        Purchases.getOfferings(),
+        _availablePlans(),
       ).wait;
+      var serverQuota = initialQuota;
+      final active = _entitlement(info)?.isActive == true;
+      if (family != null &&
+          identical(family, _familyQuota) &&
+          appUserId == _quotaUserId) {
+        serverQuota = await family.applyStoreStatus(
+          generation: generation!,
+          active: active,
+          wasPending: wasPending,
+          quota: initialQuota,
+        );
+      }
       return _buildSnapshot(
         info,
         offerings,
@@ -260,15 +394,40 @@ class SubscriptionService {
     } catch (e) {
       debugPrint('BookFort RevenueCat load error: $e');
       final serverQuota = await quotaFuture;
-      final fallback = _snapshotFromServerOnly(
-        serverQuota,
-        appConfig: config,
-      );
+      if (family != null && identical(family, _familyQuota) && family.pending) {
+        return SubscriptionSnapshot(
+          isConfigured: true,
+          isPro: true,
+          planTitle: 'BookFort Plus',
+          statusSummary: subscriptionSyncWarning,
+          imagesLimit: config.proMonthlyImageLimit,
+        );
+      }
+      final fallback = _snapshotFromServerOnly(serverQuota, appConfig: config);
       return fallback.copyWith(
         isConfigured: true,
         errorMessage: 'Check your connection and tap Refresh to try again.',
       );
     }
+  }
+
+  Future<SubscriptionSnapshot> _afterStoreChange(
+    CustomerInfo info,
+    String? appUserId,
+    AppConfig config,
+  ) async {
+    final family = _familyQuota;
+    final quota = family != null && appUserId == _quotaUserId
+        ? await family.reconcile(
+            expectsPlus: _entitlement(info)?.isActive == true,
+          )
+        : null;
+    return _buildSnapshot(
+      info,
+      await _availablePlans(),
+      serverQuota: quota,
+      appConfig: config,
+    );
   }
 
   Future<SubscriptionActionResult> purchase(
@@ -288,22 +447,18 @@ class SubscriptionService {
       final result = await Purchases.purchase(
         PurchaseParams.package(option.package!),
       );
-      await _syncServerSubscription();
-      final (serverQuota, offerings) = await (
-        _fetchServerQuota(),
-        Purchases.getOfferings(),
-      ).wait;
-      final snapshot = _buildSnapshot(
+      final snapshot = await _afterStoreChange(
         result.customerInfo,
-        offerings,
-        serverQuota: serverQuota,
-        appConfig: config,
+        appUserId,
+        config,
       );
       return SubscriptionActionResult(
         snapshot: snapshot,
-        message: snapshot.isPro
-            ? 'Welcome to ${snapshot.planTitle}!'
-            : 'Purchase completed.',
+        message:
+            snapshot.errorMessage ??
+            (snapshot.isPro
+                ? 'Welcome to ${snapshot.planTitle}!'
+                : 'Purchase completed.'),
       );
     } on PlatformException catch (e) {
       final code = PurchasesErrorHelper.getErrorCode(e);
@@ -341,22 +496,14 @@ class SubscriptionService {
     try {
       await _ensureConfigured(appUserId: appUserId);
       final info = await Purchases.restorePurchases();
-      await _syncServerSubscription();
-      final (serverQuota, offerings) = await (
-        _fetchServerQuota(),
-        Purchases.getOfferings(),
-      ).wait;
-      final snapshot = _buildSnapshot(
-        info,
-        offerings,
-        serverQuota: serverQuota,
-        appConfig: config,
-      );
+      final snapshot = await _afterStoreChange(info, appUserId, config);
       return SubscriptionActionResult(
         snapshot: snapshot,
-        message: snapshot.isPro
-            ? 'Your ${snapshot.planTitle} subscription has been restored!'
-            : 'No active subscriptions were found for this store account.',
+        message:
+            snapshot.errorMessage ??
+            (snapshot.isPro
+                ? 'Your ${snapshot.planTitle} subscription has been restored!'
+                : 'No active subscriptions were found for this store account.'),
       );
     } on PlatformException catch (e) {
       final code = PurchasesErrorHelper.getErrorCode(e);
@@ -379,6 +526,8 @@ class SubscriptionService {
   }
 
   Future<void> logOut() async {
+    _quotaUserId = null;
+    _quota = null;
     if (!_sdkConfigured) return;
     try {
       final isAnon = await Purchases.isAnonymous;
@@ -433,15 +582,15 @@ class SubscriptionService {
 
   SubscriptionSnapshot _buildSnapshot(
     CustomerInfo info,
-    Offerings offerings, {
+    Offerings? offerings, {
     ServerQuotaStatus? serverQuota,
     AppConfig appConfig = AppConfig.defaults,
   }) {
-    final activeEntitlements = info.entitlements.active;
-    final entitlement =
-        activeEntitlements[AppEnv.revenueCatEntitlementId] ??
-        (activeEntitlements.isNotEmpty ? activeEntitlements.values.first : null);
+    final entitlement = _entitlement(info);
+    final pending = subscriptionSyncPending;
+    if (pending) serverQuota = null;
     final isPro =
+        pending ||
         (entitlement != null && entitlement.isActive) ||
         (serverQuota?.isPro == true);
 
@@ -455,7 +604,7 @@ class SubscriptionService {
     final willRenew = entitlement?.willRenew ?? serverQuota?.willRenew ?? false;
     final packages = <SubscriptionPlanOption>[
       for (final pkg
-          in offerings.current?.availablePackages ?? const <Package>[])
+          in offerings?.current?.availablePackages ?? const <Package>[])
         SubscriptionPlanOption(
           id: pkg.identifier,
           title: pkg.storeProduct.title.isNotEmpty
@@ -492,6 +641,11 @@ class SubscriptionService {
       willRenew: willRenew,
       managementUrl: info.managementURL,
       packages: packages,
+      errorMessage: pending
+          ? subscriptionSyncWarning
+          : packages.isEmpty && !isPro
+          ? 'Plans are unavailable. Tap Refresh to try again.'
+          : null,
     );
   }
 
@@ -535,20 +689,17 @@ class SubscriptionService {
     _ => '',
   };
 
-  static String friendlyPurchaseError(PurchasesErrorCode code) => switch (code) {
-    PurchasesErrorCode.networkError ||
-    PurchasesErrorCode.offlineConnectionError =>
-      'No internet connection. Please check your Wi-Fi and try again.',
-    PurchasesErrorCode.purchaseNotAllowedError =>
-      'Purchases are restricted on this device (check Screen Time or App Store settings).',
-    PurchasesErrorCode.paymentPendingError =>
-      'Your purchase is pending approval (for example, Ask to Buy). It will unlock automatically once approved.',
-    PurchasesErrorCode.productAlreadyPurchasedError =>
-      'You already own this plan. Tap Restore Purchases to refresh your access.',
-    PurchasesErrorCode.storeProblemError =>
-      'The App Store or Google Play had a brief hiccup. Please try again in a moment.',
-    _ => 'Could not complete the purchase right now. Please try again.',
-  };
+  static String friendlyPurchaseError(PurchasesErrorCode code) =>
+      switch (code) {
+        PurchasesErrorCode.networkError ||
+        PurchasesErrorCode.offlineConnectionError =>
+          'No internet connection. Please check your Wi-Fi and try again.',
+        PurchasesErrorCode.purchaseNotAllowedError => 'Purchases are restricted on this device (check Screen Time or App Store settings).',
+        PurchasesErrorCode.paymentPendingError => 'Your purchase is pending approval (for example, Ask to Buy). It will unlock automatically once approved.',
+        PurchasesErrorCode.productAlreadyPurchasedError => 'You already own this plan. Tap Restore Purchases to refresh your access.',
+        PurchasesErrorCode.storeProblemError => 'The App Store or Google Play had a brief hiccup. Please try again in a moment.',
+        _ => 'Could not complete the purchase right now. Please try again.',
+      };
 }
 
 final subscriptionServiceProvider = Provider<SubscriptionService>(
@@ -559,10 +710,13 @@ final subscriptionServiceProvider = Provider<SubscriptionService>(
 );
 
 class SubscriptionNotifier extends AsyncNotifier<SubscriptionSnapshot> {
+  int _revision = 0;
+
   @override
   Future<SubscriptionSnapshot> build() async {
+    _revision++;
     final parent = ref.watch(parentProfileProvider).asData?.value;
-    ref.watch(currentAppConfigProvider);
+    // Settings watches limits separately. Config changes need no store reload.
     final appUserId = AppEnv.remote ? parent?.id : null;
     return ref
         .read(subscriptionServiceProvider)
@@ -570,29 +724,32 @@ class SubscriptionNotifier extends AsyncNotifier<SubscriptionSnapshot> {
   }
 
   Future<void> refresh() async {
+    final revision = ++_revision;
     final parent = ref.read(parentProfileProvider).asData?.value;
     final appUserId = AppEnv.remote ? parent?.id : null;
     await ref.read(appConfigProvider.notifier).refresh();
-    if (!ref.mounted) return;
+    if (!ref.mounted || revision != _revision) return;
     if (AppEnv.remote) {
       unawaited(ref.read(libraryProvider.notifier).refresh());
     }
-    state = await AsyncValue.guard(
+    final snapshot = await AsyncValue.guard(
       () => ref
           .read(subscriptionServiceProvider)
           .loadSnapshot(appUserId: appUserId),
     );
+    if (ref.mounted && revision == _revision) state = snapshot;
   }
 
   Future<SubscriptionActionResult> purchase(
     SubscriptionPlanOption option,
   ) async {
+    final revision = ++_revision;
     final parent = ref.read(parentProfileProvider).asData?.value;
     final appUserId = AppEnv.remote ? parent?.id : null;
     final result = await ref
         .read(subscriptionServiceProvider)
         .purchase(option, appUserId: appUserId);
-    if (ref.mounted) {
+    if (ref.mounted && revision == _revision) {
       state = AsyncData(result.snapshot);
       unawaited(ref.read(appConfigProvider.notifier).refresh());
       if (AppEnv.remote) {
@@ -603,12 +760,13 @@ class SubscriptionNotifier extends AsyncNotifier<SubscriptionSnapshot> {
   }
 
   Future<SubscriptionActionResult> restore() async {
+    final revision = ++_revision;
     final parent = ref.read(parentProfileProvider).asData?.value;
     final appUserId = AppEnv.remote ? parent?.id : null;
     final result = await ref
         .read(subscriptionServiceProvider)
         .restore(appUserId: appUserId);
-    if (ref.mounted) {
+    if (ref.mounted && revision == _revision) {
       state = AsyncData(result.snapshot);
       unawaited(ref.read(appConfigProvider.notifier).refresh());
       if (AppEnv.remote) {

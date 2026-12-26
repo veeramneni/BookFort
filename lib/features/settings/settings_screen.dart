@@ -10,6 +10,7 @@ import 'package:bookfort/features/family/family_providers.dart';
 import 'package:bookfort/services/app_config_service.dart';
 import 'package:bookfort/services/app_info_service.dart';
 import 'package:bookfort/services/feedback_service.dart';
+import 'package:bookfort/services/review_service.dart';
 import 'package:bookfort/services/subscription_service.dart';
 import 'package:bookfort/ui/components.dart';
 import 'package:bookfort/ui/privacy_policy_screen.dart';
@@ -27,7 +28,9 @@ final accountManagementEnabledProvider = Provider<bool>((_) => AppEnv.remote);
 
 /// Grown-up Settings screen (accessed from Parent Studio, behind the parental gate).
 class SettingsScreen extends ConsumerStatefulWidget {
-  const SettingsScreen({super.key});
+  const SettingsScreen({super.key, this.subscriptionOnly = false});
+
+  final bool subscriptionOnly;
 
   @override
   ConsumerState<SettingsScreen> createState() => _SettingsScreenState();
@@ -39,6 +42,39 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   bool _refreshing = false;
   bool _revokingConsent = false;
   bool _deletingAccount = false;
+  bool _openingRating = false;
+
+  @override
+  void initState() {
+    super.initState();
+    // The quota dialog just refreshed the plan comparison before opening.
+    if (AppEnv.remote && !widget.subscriptionOnly) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && !ref.read(appConfigProvider).isLoading) {
+          ref.invalidate(appConfigProvider);
+        }
+      });
+    }
+  }
+
+  Future<void> _rateBookFort() async {
+    if (_openingRating) return;
+    setState(() => _openingRating = true);
+    try {
+      final outcome = await ref.read(reviewServiceProvider).openManualRating();
+      if (!mounted) return;
+      if (outcome == ManualRatingOutcome.unavailable ||
+          outcome == ManualRatingOutcome.failed) {
+        showSpToast(
+          context,
+          'Store ratings aren’t available on this device right now.',
+          icon: Icons.info_outline_rounded,
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _openingRating = false);
+    }
+  }
 
   Future<void> _openUrl(Uri uri, {required String label}) async {
     try {
@@ -73,7 +109,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
         showSpToast(
           context,
           result.message!,
-          icon: result.isError
+          icon: result.isError || result.snapshot.errorMessage != null
               ? Icons.info_outline_rounded
               : Icons.celebration_rounded,
         );
@@ -93,7 +129,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
         showSpToast(
           context,
           result.message!,
-          icon: result.isError
+          icon: result.isError || result.snapshot.errorMessage != null
               ? Icons.info_outline_rounded
               : Icons.verified_rounded,
         );
@@ -223,6 +259,38 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   Widget build(BuildContext context) {
     final t = Theme.of(context).textTheme;
     final subAsync = ref.watch(subscriptionProvider);
+    if (widget.subscriptionOnly) {
+      return Scaffold(
+        appBar: AppBar(title: const Text('BookFort Plus')),
+        body: Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 680),
+            child: ListView(
+              padding: const EdgeInsets.all(16),
+              children: [
+                _buildSubscriptionCard(context, t, subAsync),
+                Wrap(
+                  alignment: WrapAlignment.center,
+                  children: [
+                    TextButton(
+                      onPressed: () => _openUrl(
+                        AppLinks.termsOfService,
+                        label: 'Terms of Service',
+                      ),
+                      child: const Text('Terms of Service'),
+                    ),
+                    TextButton(
+                      onPressed: () => openPrivacyPolicy(context),
+                      child: const Text('Privacy Policy'),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+    }
     final versionAsync = ref.watch(appVersionProvider);
     final parent = ref.watch(parentProfileProvider).asData?.value;
     final accountManagementEnabled = ref.watch(
@@ -269,12 +337,26 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
               const SizedBox(height: 12),
               SpCard(
                 padding: EdgeInsets.zero,
-                child: _SettingsTile(
-                  icon: Icons.rate_review_outlined,
-                  iconColor: SpColors.coral,
-                  title: 'Leave Feedback',
-                  subtitle: 'Share an idea, report a bug, or say hello',
-                  onTap: () => _openFeedbackSheet(versionInfo),
+                child: Column(
+                  children: [
+                    _SettingsTile(
+                      icon: Icons.rate_review_outlined,
+                      iconColor: SpColors.coral,
+                      title: 'Leave Feedback',
+                      subtitle: 'Share an idea, report a bug, or say hello',
+                      onTap: () => _openFeedbackSheet(versionInfo),
+                    ),
+                    const Divider(height: 1, indent: 64),
+                    _SettingsTile(
+                      icon: Icons.star_rounded,
+                      iconColor: SpColors.sunshine,
+                      title: 'Rate BookFort',
+                      subtitle:
+                          'Enjoying BookFort? Leave a quick store rating',
+                      trailingIcon: Icons.open_in_new_rounded,
+                      onTap: _openingRating ? null : _rateBookFort,
+                    ),
+                  ],
                 ),
               ),
               const SizedBox(height: 24),
@@ -417,6 +499,16 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     final snapshot =
         subAsync.asData?.value ?? SubscriptionSnapshot.unconfiguredFree;
     final appConfig = ref.watch(currentAppConfigProvider);
+    final plus = appConfig.proMonthlyImageLimit;
+    final limit = appConfig.isLoadedFromServer || snapshot.imagesUsed == null
+        ? (snapshot.isPro ? plus : appConfig.freeMonthlyImageLimit)
+        : snapshot.imagesLimit;
+    final summary = snapshot.isPro
+        ? snapshot.statusSummary
+        : limit == plus
+            ? 'Free and BookFort Plus both include $limit illustrations per month.'
+            : 'Free includes $limit illustrations per month. '
+                'BookFort Plus includes $plus illustrations per month.';
     final busy = _purchasingPackageId != null || _restoring;
 
     return SpCard(
@@ -455,11 +547,11 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
             ],
           ),
           const SizedBox(height: 10),
-          Text(snapshot.statusSummary, style: t.bodyMedium),
+          Text(summary, style: t.bodyMedium),
           const SizedBox(height: 12),
           _MonthlyQuotaMeter(
             imagesUsed: snapshot.imagesUsed,
-            imagesLimit: snapshot.imagesLimit,
+            imagesLimit: limit,
             maxPagesPerBook: snapshot.isPro
                 ? appConfig.proMaxMainPagesPerBook
                 : appConfig.freeMaxMainPagesPerBook,
@@ -480,6 +572,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                 padding: const EdgeInsets.only(bottom: 10),
                 child: _PlanOptionTile(
                   option: option,
+                  monthlyLimit: plus,
                   loading: _purchasingPackageId == option.id,
                   disabled: busy,
                   onSelect: () => _purchase(option),
@@ -619,12 +712,14 @@ class _MonthlyQuotaMeter extends StatelessWidget {
 class _PlanOptionTile extends StatelessWidget {
   const _PlanOptionTile({
     required this.option,
+    required this.monthlyLimit,
     required this.loading,
     required this.disabled,
     required this.onSelect,
   });
 
   final SubscriptionPlanOption option;
+  final int monthlyLimit;
   final bool loading;
   final bool disabled;
   final VoidCallback onSelect;
@@ -668,10 +763,13 @@ class _PlanOptionTile extends StatelessWidget {
                       : '${option.priceString} ${option.periodLabel}',
                   style: t.titleSmall?.copyWith(color: SpColors.grape),
                 ),
-                if (option.description.isNotEmpty) ...[
-                  const SizedBox(height: 2),
+                const SizedBox(height: 2),
+                Text('$monthlyLimit illustrations per month', style: t.bodySmall),
+                // Keep unrelated store copy, but never repeat a stale quota.
+                if (option.description.isNotEmpty &&
+                    !RegExp(r'illustration|image', caseSensitive: false)
+                        .hasMatch(option.description))
                   Text(option.description, style: t.bodySmall),
-                ],
               ],
             ),
           ),

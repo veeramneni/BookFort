@@ -774,13 +774,13 @@ final Set<String> _inFlightPdfExports = <String>{};
 /// **Save or Share Full-Color PDF** (`Printing.sharePdf`) and **Print Book**
 /// (`Printing.layoutPdf` with `OutputType.photo`) so saving/sharing never picks
 /// up a monochrome printer's grayscale preview.
-Future<void> exportBookPdfWithRecovery(
+Future<bool> exportBookPdfWithRecovery(
   BuildContext context,
   WidgetRef ref,
   Book book, {
   PdfExportMode? mode,
 }) async {
-  if (!_inFlightPdfExports.add(book.id)) return;
+  if (!_inFlightPdfExports.add(book.id)) return false;
 
   final navigator = Navigator.of(context, rootNavigator: true);
   var progressOpen = false;
@@ -822,7 +822,7 @@ Future<void> exportBookPdfWithRecovery(
   try {
     if (!await confirmParentSharing(context, ref, 'export a PDF') ||
         !context.mounted) {
-      return;
+      return false;
     }
     showProgress('Checking safety & preparing your book PDF…');
     final notifier = ref.read(libraryProvider.notifier);
@@ -836,7 +836,7 @@ Future<void> exportBookPdfWithRecovery(
           icon: Icons.info_outline_rounded,
         );
       }
-      return;
+      return false;
     }
 
     // Lock export to the exact verified snapshot so concurrent edits neither
@@ -861,14 +861,14 @@ Future<void> exportBookPdfWithRecovery(
         );
         hideProgress();
 
-        if (!context.mounted) return;
+        if (!context.mounted) return false;
         final chosenMode =
             mode ??
             await _showPdfReadyActionDialog(
               context,
               book: resolvedSnapshot,
             );
-        if (chosenMode == null || !context.mounted) return;
+        if (chosenMode == null || !context.mounted) return false;
 
         final screenSize = MediaQuery.sizeOf(context);
         final shareBounds = Rect.fromCenter(
@@ -885,10 +885,10 @@ Future<void> exportBookPdfWithRecovery(
         if (err != null && context.mounted) {
           showSpToast(context, err, icon: Icons.info_outline_rounded);
         }
-        return;
+        return err == null;
       } on PdfArtworkLoadException catch (e) {
         hideProgress();
-        if (!context.mounted) return;
+        if (!context.mounted) return false;
         final choice = await showDialog<String>(
           context: context,
           builder: (ctx) => AlertDialog(
@@ -922,13 +922,13 @@ Future<void> exportBookPdfWithRecovery(
           exportWithoutMissingArtwork = true;
           continue;
         }
-        return;
+        return false;
       } on PdfFontLoadException catch (e) {
         hideProgress();
         if (context.mounted) {
           showSpToast(context, e.userMessage, icon: Icons.info_outline_rounded);
         }
-        return;
+        return false;
       } catch (_) {
         hideProgress();
         if (context.mounted) {
@@ -938,7 +938,7 @@ Future<void> exportBookPdfWithRecovery(
             icon: Icons.info_outline_rounded,
           );
         }
-        return;
+        return false;
       }
     }
   } finally {

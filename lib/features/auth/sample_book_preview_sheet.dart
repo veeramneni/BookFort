@@ -34,7 +34,7 @@ class _SampleBookPreviewSheet extends ConsumerStatefulWidget {
 
 class _SampleBookPreviewSheetState
     extends ConsumerState<_SampleBookPreviewSheet> {
-  final _book = buildSampleBook(authorId: 'sample', authorName: 'Maya');
+  final _book = buildSampleBook(authorId: 'sample', authorName: 'BookFort');
   final _pageController = BookPageFlipController();
   late final NarrationService _narration;
   int _pageIndex = 0;
@@ -150,7 +150,7 @@ class _SampleBookPreviewSheetState
                           Text(_book.title, style: t.headlineSmall),
                           const SizedBox(height: 2),
                           Text(
-                            'Sample book · 100% kid-written, illustrated by Hoot',
+                            'Sample book by ${_book.byline}',
                             style: t.bodySmall,
                           ),
                         ],
