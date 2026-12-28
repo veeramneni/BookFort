@@ -1,0 +1,36 @@
+.guide {max-width: 54rem; padding-block: clamp(2rem,5vw,4rem); font-size:1.14rem; overflow-wrap:anywhere}
+.guide h1 {font-size:clamp(2.4rem,5vw,4rem); line-height:1.05}
+.guide h2 {font-size:1.8rem; margin:2rem 0 .65rem}
+.head {display:flow-root; margin-bottom:1.5rem}
+.head img,.phone {float:right; width:26%; height:auto; border-radius:1.5rem; margin:0 0 1rem 1.5rem}
+.phone {border:4px solid var(--ink)}
+.guide article {display:flow-root}
+.guide article a,aside p a {color:var(--grape); font-weight:700}
+.guide li {margin-bottom:1rem; padding-left:.5rem}
+.guide li::marker {color:var(--grape); font-weight:bold}
+.cards,.tiles,.sheet {display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,15rem),1fr)); gap:1rem}
+.cards a,.play,label {background:var(--lavender); border-radius:1.25rem; padding:1.4rem}
+.cards a {font:600 1.35rem/1.25 Fredoka,sans-serif; text-decoration:none; border:2px solid transparent}
+.cards a:nth-child(3n+2) {background:#ffe4d7}
+.cards a:nth-child(3n) {background:#d8f4ec}
+.cards a:hover {border-color:var(--grape)}
+.guide figure {max-width:30rem; margin:1.5rem auto}
+.guide figure img {height:auto; border-radius:1rem; margin-bottom:.7rem}
+.play {text-align:center; margin-bottom:1rem}
+output {display:block; font:600 clamp(1.6rem,4vw,2.3rem)/1.25 Fredoka,sans-serif}
+output span {display:block; margin:.4rem}
+button {font:700 1.15rem Nunito,sans-serif; background:var(--grape); color:white; border:0; border-radius:2rem; padding:.85rem 1.6rem; margin:1.4rem 0 .4rem; cursor:pointer}
+button:hover {background:var(--grape-dark)}
+.sheet {grid-template-columns:repeat(auto-fit,minmax(min(100%,21rem),1fr))}
+textarea {display:block; width:100%; min-height:8rem; margin-top:.5rem; border:1px solid var(--grape); border-radius:.6rem; padding:.6rem; font:inherit}
+label span {display:none}
+aside p {margin-top:2rem}
+@media(max-width:38rem){.phone {float:none;width:65%;margin:1rem auto}.head img {margin-left:.6rem}}
+@media print {
+  header.masthead,footer.footer,aside,.head img,button,.skip,textarea,.head p {display:none}
+  .guide {width:100%;padding:0;font-size:11pt}
+  .guide h1 {font-size:20pt}
+  .sheet {display:block}
+  label {display:block;break-inside:avoid;border:1px solid;padding:6pt;margin-bottom:6pt}
+  label span {display:block;white-space:pre-wrap;min-height:72pt;overflow-wrap:anywhere}
+}

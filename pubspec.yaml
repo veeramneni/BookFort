@@ -2,7 +2,7 @@ name: bookfort
 description: "BookFort: kids write and illustrate their own picture books"
 publish_to: 'none'
 
-version: 1.0.2+6
+version: 1.0.3+7
 
 environment:
   sdk: ^3.13.7
